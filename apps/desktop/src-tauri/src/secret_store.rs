@@ -36,26 +36,52 @@ pub enum SecretSlot {
     /// only. It maps onto the same config field so the shared save/load
     /// plumbing stays total, but it never appears in [`SecretSlot::active`].
     AsrApiKeyLegacy,
-    CorrectorApiKey,
+    /// Corrector key scoped to one saved endpoint profile
+    /// (`corrector-api-key-<profile id>`). One settings field, several
+    /// profiles: a shared item would send one vendor's key to another on
+    /// every switch.
+    CorrectorApiKey {
+        profile_id: Arc<str>,
+    },
+    /// The pre-profile `corrector-api-key` item. Read only for the one-time
+    /// migration into the active profile's slot.
+    CorrectorApiKeyLegacy,
 }
 
 impl SecretSlot {
     /// The slots backing the config's credential fields: the corrector key
-    /// plus the ASR key scoped to the *currently configured* provider.
-    pub fn active(asr_provider: &str) -> Vec<SecretSlot> {
+    /// for the active profile, plus the ASR key scoped to the *currently
+    /// configured* provider. An empty profile id falls back to the legacy
+    /// corrector account so a half-migrated config still has a slot.
+    pub fn active(asr_provider: &str, corrector_profile_id: &str) -> Vec<SecretSlot> {
+        let profile_id = corrector_profile_id.trim();
+        let corrector = if profile_id.is_empty() {
+            SecretSlot::CorrectorApiKeyLegacy
+        } else {
+            SecretSlot::corrector(profile_id)
+        };
         vec![
             SecretSlot::AsrApiKey {
                 provider: Self::normalize_provider(asr_provider).into(),
             },
-            SecretSlot::CorrectorApiKey,
+            corrector,
         ]
+    }
+
+    pub fn corrector(profile_id: &str) -> Self {
+        SecretSlot::CorrectorApiKey {
+            profile_id: profile_id.trim().into(),
+        }
     }
 
     pub fn account(&self) -> String {
         match self {
             SecretSlot::AsrApiKey { provider } => format!("asr-api-key-{provider}"),
             SecretSlot::AsrApiKeyLegacy => "asr-api-key".to_owned(),
-            SecretSlot::CorrectorApiKey => "corrector-api-key".to_owned(),
+            SecretSlot::CorrectorApiKey { profile_id } => {
+                format!("corrector-api-key-{profile_id}")
+            }
+            SecretSlot::CorrectorApiKeyLegacy => "corrector-api-key".to_owned(),
         }
     }
 
@@ -106,7 +132,7 @@ impl SecretSync {
     fn index(slot: &SecretSlot) -> usize {
         match slot {
             SecretSlot::AsrApiKey { .. } | SecretSlot::AsrApiKeyLegacy => 0,
-            SecretSlot::CorrectorApiKey => 1,
+            SecretSlot::CorrectorApiKey { .. } | SecretSlot::CorrectorApiKeyLegacy => 1,
         }
     }
 
@@ -384,17 +410,17 @@ pub(crate) mod tests {
         // fill an EMPTY slot; an existing stored key wins on load.
         let store = FakeStore::default();
         store
-            .set(SecretSlot::CorrectorApiKey, "release-key")
+            .set(SecretSlot::corrector("default"), "release-key")
             .unwrap();
         let sync = SecretSync::default();
         let mut field = "dev-key".to_string();
-        let outcome = load_slot(&store, &sync, SecretSlot::CorrectorApiKey, &mut field);
+        let outcome = load_slot(&store, &sync, SecretSlot::corrector("default"), &mut field);
         assert_eq!(field, "release-key", "stored credential wins");
         assert_eq!(outcome, LoadOutcome::Migrated);
         // Same value: plain no-op write path stays.
         let mut same = "release-key".to_string();
         assert_eq!(
-            load_slot(&store, &sync, SecretSlot::CorrectorApiKey, &mut same),
+            load_slot(&store, &sync, SecretSlot::corrector("default"), &mut same),
             LoadOutcome::Migrated
         );
         // Empty slot: the file value migrates in.
@@ -528,16 +554,16 @@ pub(crate) mod tests {
         store
             .items
             .lock()
-            .insert("corrector-api-key".to_owned(), "sk-kc".into());
+            .insert("corrector-api-key-default".to_owned(), "sk-kc".into());
         let sync = SecretSync::default();
         let mut value = String::new();
-        load_slot(&store, &sync, SecretSlot::CorrectorApiKey, &mut value);
+        load_slot(&store, &sync, SecretSlot::corrector("default"), &mut value);
         assert_eq!(value, "sk-kc");
         // Unchanged value does not rewrite the Keychain on every save.
         assert!(save_slot(
             &store,
             &sync,
-            SecretSlot::CorrectorApiKey,
+            SecretSlot::corrector("default"),
             &value
         ));
         assert_eq!(*store.writes.lock(), 0);
@@ -614,19 +640,19 @@ pub(crate) mod tests {
         assert!(save_slot(
             &store,
             &sync,
-            SecretSlot::CorrectorApiKey,
+            SecretSlot::corrector("default"),
             "sk-new"
         ));
         assert_eq!(
             store
                 .items
                 .lock()
-                .get("corrector-api-key")
+                .get("corrector-api-key-default")
                 .map(String::as_str),
             Some("sk-new")
         );
         assert_eq!(
-            sync.get(&SecretSlot::CorrectorApiKey),
+            sync.get(&SecretSlot::corrector("default")),
             SlotSync::Known("sk-new".into())
         );
     }
@@ -644,17 +670,26 @@ pub(crate) mod tests {
             "asr-api-key-volcengine".to_owned()
         );
         assert_eq!(
-            SecretSlot::active("LOCAL_QWEN")[0].account(),
+            SecretSlot::active("LOCAL_QWEN", "default")[0].account(),
             "asr-api-key-local_qwen"
         );
         assert_eq!(
             SecretSlot::AsrApiKeyLegacy.account(),
             "asr-api-key".to_owned()
         );
-        // The active set scopes the ASR slot to the configured provider.
         assert_eq!(
-            SecretSlot::active("minimax"),
-            vec![asr_slot("minimax"), SecretSlot::CorrectorApiKey]
+            SecretSlot::CorrectorApiKeyLegacy.account(),
+            "corrector-api-key".to_owned()
+        );
+        assert_eq!(
+            SecretSlot::corrector("default").account(),
+            "corrector-api-key-default".to_owned()
+        );
+        // The active set scopes the ASR slot to the configured provider and
+        // the corrector slot to the active profile.
+        assert_eq!(
+            SecretSlot::active("minimax", "default"),
+            vec![asr_slot("minimax"), SecretSlot::corrector("default")]
         );
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "lumen-llm-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Saved LLM endpoint profiles and live model-list parsing"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

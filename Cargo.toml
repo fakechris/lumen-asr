@@ -4,6 +4,7 @@ members = [
   "crates/lumen-core",
   "crates/lumen-asr",
   "crates/lumen-corrector",
+  "crates/lumen-llm-settings",
   "crates/lumen-dictionary",
   "crates/lumen-edit-learning",
   "crates/lumen-eval",
@@ -19,6 +20,7 @@ default-members = [
   "crates/lumen-core",
   "crates/lumen-asr",
   "crates/lumen-corrector",
+  "crates/lumen-llm-settings",
   "crates/lumen-dictionary",
   "crates/lumen-edit-learning",
   "crates/lumen-eval",
@@ -59,6 +61,7 @@ lumen-core = { path = "crates/lumen-core" }
 lumen-eval = { path = "crates/lumen-eval" }
 lumen-asr = { path = "crates/lumen-asr" }
 lumen-corrector = { path = "crates/lumen-corrector" }
+lumen-llm-settings = { path = "crates/lumen-llm-settings" }
 lumen-dictionary = { path = "crates/lumen-dictionary" }
 lumen-edit-learning = { path = "crates/lumen-edit-learning" }
 lumen-store = { path = "crates/lumen-store" }

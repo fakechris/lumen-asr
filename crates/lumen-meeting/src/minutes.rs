@@ -639,6 +639,7 @@ mod tests {
                     engine: CorrectorEngineId::OpenAiCompatible,
                     model_applied: true,
                     fallback_reason: None,
+                    discarded_text: None,
                 }),
                 Err(()) => Err(CorrectorError::Timeout),
             }
@@ -685,6 +686,7 @@ mod tests {
                 engine: CorrectorEngineId::OpenAiCompatible,
                 model_applied: true,
                 fallback_reason: None,
+                discarded_text: None,
             })
         }
     }
@@ -788,6 +790,7 @@ mod tests {
                     engine: CorrectorEngineId::OpenAiCompatible,
                     model_applied: true,
                     fallback_reason: None,
+                    discarded_text: None,
                 }),
                 Err(()) => Err(CorrectorError::Timeout),
             }

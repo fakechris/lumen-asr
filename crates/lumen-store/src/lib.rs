@@ -391,6 +391,9 @@ pub struct PipelineMetrics {
     pub asr_worker_reused: Option<bool>,
     pub asr_runtime: Option<AsrRuntimeDiagnostics>,
     pub corrector_fallback: bool,
+    /// Model text kept when an integrity check rejected it. Absent on older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrector_candidate: Option<String>,
     pub insertion_outcome: InsertionOutcome,
     /// Compatibility field derived from `insertion_outcome`.
     pub insert_succeeded: bool,
@@ -412,6 +415,8 @@ struct PipelineMetricsDeserialize {
     asr_worker_reused: Option<bool>,
     asr_runtime: Option<AsrRuntimeDiagnostics>,
     corrector_fallback: bool,
+    #[serde(default)]
+    corrector_candidate: Option<String>,
     insertion_outcome: Option<InsertionOutcome>,
     insert_succeeded: bool,
     stage_issues: Vec<PipelineStageIssue>,
@@ -433,6 +438,7 @@ impl Default for PipelineMetricsDeserialize {
             asr_worker_reused: current.asr_worker_reused,
             asr_runtime: current.asr_runtime,
             corrector_fallback: current.corrector_fallback,
+            corrector_candidate: current.corrector_candidate,
             insertion_outcome: None,
             insert_succeeded: current.insert_succeeded,
             stage_issues: current.stage_issues,
@@ -466,6 +472,7 @@ impl<'de> Deserialize<'de> for PipelineMetrics {
             asr_worker_reused: value.asr_worker_reused,
             asr_runtime: value.asr_runtime,
             corrector_fallback: value.corrector_fallback,
+            corrector_candidate: value.corrector_candidate,
             insertion_outcome,
             insert_succeeded: insertion_outcome == InsertionOutcome::Inserted,
             stage_issues: value.stage_issues,
@@ -488,6 +495,7 @@ impl Default for PipelineMetrics {
             asr_worker_reused: None,
             asr_runtime: None,
             corrector_fallback: false,
+            corrector_candidate: None,
             insertion_outcome: InsertionOutcome::NotRequested,
             insert_succeeded: false,
             stage_issues: Vec::new(),
@@ -3716,6 +3724,7 @@ mod tests {
         .unwrap();
         assert_eq!(inserted.insertion_outcome, InsertionOutcome::Inserted);
         assert!(inserted.insert_succeeded);
+        assert_eq!(inserted.corrector_candidate, None);
 
         let ambiguous_false: PipelineMetrics = serde_json::from_str(
             r#"{
@@ -3726,6 +3735,21 @@ mod tests {
         .unwrap();
         assert_eq!(ambiguous_false.insertion_outcome, InsertionOutcome::Unknown);
         assert!(!ambiguous_false.insert_succeeded);
+    }
+
+    #[test]
+    fn corrector_candidate_roundtrips_and_stays_absent_on_older_rows() {
+        let mut metrics = PipelineMetrics::default();
+        metrics.corrector_candidate = Some("So you decide based on task complexity?".into());
+        let json = serde_json::to_string(&metrics).unwrap();
+        let restored: PipelineMetrics = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.corrector_candidate.as_deref(),
+            Some("So you decide based on task complexity?")
+        );
+
+        let legacy: PipelineMetrics = serde_json::from_str(r#"{"schema_version":3}"#).unwrap();
+        assert_eq!(legacy.corrector_candidate, None);
     }
 
     #[test]

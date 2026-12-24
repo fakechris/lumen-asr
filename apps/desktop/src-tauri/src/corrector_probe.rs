@@ -50,15 +50,8 @@ fn list_ollama_models_http(base: &str) -> Result<Vec<String>, String> {
     if !resp.status().is_success() {
         return Err(format!("ollama HTTP {}", resp.status()));
     }
-    let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-    let mut models = Vec::new();
-    if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
-        for m in arr {
-            if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-                models.push(name.to_string());
-            }
-        }
-    }
+    let body = resp.text().map_err(|e| e.to_string())?;
+    let mut models = lumen_llm_settings::parse_model_catalog(&body)?;
     models.sort();
     Ok(models)
 }
@@ -150,6 +143,91 @@ pub fn ollama_list_models() -> Result<Vec<String>, String> {
     list_ollama_models_http(&ollama_base())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListProviderModelsInput {
+    pub base_url: String,
+    pub provider: Option<String>,
+    pub api_key: Option<String>,
+}
+
+/// Ask the endpoint which models it currently serves.
+///
+/// Preset names stay suggestions. This list is what the dropdown shows after
+/// a refresh. A typed API key is used as-is. When the field is blank, the
+/// saved key is sent only if the form still points at the saved endpoint, so
+/// a half-switched provider does not receive the previous vendor's key.
+#[tauri::command]
+pub async fn list_provider_models(
+    state: State<'_, AppState>,
+    input: ListProviderModelsInput,
+) -> Result<Vec<String>, String> {
+    let provider = input.provider.unwrap_or_default();
+    let urls = lumen_llm_settings::model_list_urls(&input.base_url, &provider);
+    if urls.is_empty() {
+        return Err("先填写 Base URL，再刷新模型".into());
+    }
+    let typed = input.api_key.unwrap_or_default();
+    let api_key = if !typed.trim().is_empty() {
+        typed
+    } else {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        let same_endpoint = provider.trim() == cfg.corrector.provider.trim()
+            && same_base_url(&input.base_url, &cfg.corrector.base_url);
+        if same_endpoint {
+            cfg.corrector.effective_api_key()
+        } else {
+            String::new()
+        }
+    };
+    fetch_model_catalog(&urls, &api_key).await
+}
+
+fn same_base_url(left: &str, right: &str) -> bool {
+    left.trim().trim_end_matches('/') == right.trim().trim_end_matches('/')
+}
+
+async fn fetch_model_catalog(urls: &[String], api_key: &str) -> Result<Vec<String>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut last_error = "无法获取模型列表".to_string();
+    for url in urls {
+        let mut request = client.get(url);
+        if !api_key.trim().is_empty() {
+            request = request.bearer_auth(api_key.trim());
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    return Err(format!("鉴权失败（{status}）。检查 API Key 后再刷新。"));
+                }
+                if !status.is_success() {
+                    last_error = format!("刷新模型失败：HTTP {status}");
+                    continue;
+                }
+                let body = response.text().await.map_err(|error| error.to_string())?;
+                if body.len() > 1_000_000 {
+                    last_error = "模型列表过大".to_string();
+                    continue;
+                }
+                match lumen_llm_settings::parse_model_catalog(&body) {
+                    Ok(models) if !models.is_empty() || urls.len() == 1 => return Ok(models),
+                    Ok(_) => last_error = "这个地址没有返回模型".to_string(),
+                    Err(error) => last_error = error,
+                }
+            }
+            Err(error) => last_error = format!("刷新模型失败：{error}"),
+        }
+    }
+    Err(last_error)
+}
+
 #[tauri::command]
 pub fn cancel_ollama_pull() -> Result<(), String> {
     PULL_CANCEL.store(true, Ordering::SeqCst);
@@ -234,19 +312,24 @@ pub fn apply_corrector_suggestion(
         .config
         .lock()
         .map_err(|_| "config lock poisoned".to_string())?;
+    guard.ensure_llm_profiles();
     guard.corrector.enabled = input.enabled.unwrap_or(input.provider != "none");
     guard.corrector.provider = input.provider;
     guard.corrector.base_url = input.base_url;
     guard.corrector.model = input.model;
     if let Some(k) = input.api_key {
         guard.corrector.api_key = k;
+        guard.corrector.api_key_profile = guard.corrector.active_profile_id.clone();
     } else if guard.corrector.api_key.is_empty() {
         if let Ok(k) = std::env::var("OPENAI_API_KEY") {
             guard.corrector.api_key = k;
+            guard.corrector.api_key_profile = guard.corrector.active_profile_id.clone();
         } else if let Ok(k) = std::env::var("LUMEN_CORRECTOR_API_KEY") {
             guard.corrector.api_key = k;
+            guard.corrector.api_key_profile = guard.corrector.active_profile_id.clone();
         }
     }
+    guard.sync_active_profile_from_fields(None);
     guard.save()?;
     // Re-export status via corrector_cmd helper fields
     Ok(crate::corrector_cmd::status_from(&guard))

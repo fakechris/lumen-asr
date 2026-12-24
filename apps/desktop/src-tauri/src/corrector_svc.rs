@@ -166,7 +166,7 @@ pub fn build_corrector(cfg: &CorrectorConfig) -> Result<Box<dyn Corrector + Send
 
     let oc = OpenAiCompatConfig {
         base_url,
-        api_key: cfg.api_key.clone(),
+        api_key: cfg.effective_api_key(),
         model,
         engine_id,
         timeout: Duration::from_secs(cfg.timeout_secs.max(5)),

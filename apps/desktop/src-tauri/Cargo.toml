@@ -30,6 +30,7 @@ lumen-dictionary = { workspace = true }
 lumen-edit-learning = { workspace = true }
 lumen-asr = { workspace = true }
 lumen-corrector = { workspace = true }
+lumen-llm-settings = { workspace = true }
 lumen-prompts = { workspace = true }
 lumen-eval = { workspace = true }
 lumen-transcript = { workspace = true }

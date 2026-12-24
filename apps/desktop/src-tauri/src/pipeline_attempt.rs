@@ -414,6 +414,14 @@ pub(crate) async fn run_corrector_stage(
     attempt.corrected = Some(text.clone());
     attempt.pipeline_identity.corrector_engine = engine.clone();
     attempt.pipeline_metrics.corrector_fallback = outcome_identity.fallback;
+    attempt.pipeline_metrics.corrector_candidate = result.discarded_text.and_then(|value| {
+        let trimmed = value.trim().to_string();
+        if trimmed.is_empty() || trimmed == text {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
     if attempt.pipeline_metrics.corrector_fallback {
         let reason = fallback_reason.as_deref().unwrap_or("model_not_applied");
         attempt
