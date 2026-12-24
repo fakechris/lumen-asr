@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   copyToastLabel,
+  correctorFallbackKeptText,
   correctorFallbackNotice,
   correctorFallbackReasonLabel,
   dictationDoneNotice,
@@ -18,6 +19,17 @@ test("explains granular context-integrity fallback reasons", () => {
   assert.equal(
     correctorFallbackReasonLabel("context_safety_marker_mismatch"),
     "关键动作或否定含义检查未通过",
+  );
+});
+
+test("provider failures do not claim the model was skipped", () => {
+  assert.equal(
+    correctorFallbackKeptText("provider_client_error"),
+    "AI 服务拒绝了请求。已保留识别文本。",
+  );
+  assert.equal(
+    correctorFallbackKeptText("output_expanded"),
+    "AI 输出超出原始文本范围（可能回答了问题而非整理）。已保留基础整理文本，且没有再次调用大模型。",
   );
 });
 

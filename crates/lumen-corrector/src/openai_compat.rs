@@ -221,13 +221,20 @@ impl Corrector for OpenAiCompatCorrector {
             .unwrap_or_else(|| output_token_budget(&req.text));
         let mut body = json!({
             "model": self.config.model,
-            "temperature": temperature.clamp(0.01, 1.0),
-            "max_tokens": max_tokens,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user }
             ]
         });
+        // GPT-5+, GPT-6, and the o-series reject `max_tokens` and any
+        // temperature other than the default. Older compatible APIs still
+        // require `max_tokens` plus an explicit temperature.
+        if rejects_legacy_sampling(&self.config) {
+            body["max_completion_tokens"] = json!(max_tokens);
+        } else {
+            body["temperature"] = json!(temperature.clamp(0.01, 1.0));
+            body["max_tokens"] = json!(max_tokens);
+        }
 
         let suppression = inject_no_thinking_params(&self.config, &mut body, max_tokens);
         // Pre-injection copy: the retry body when a provider rejects the
@@ -242,6 +249,7 @@ impl Corrector for OpenAiCompatCorrector {
             Some(plain)
         };
 
+        let sent = body.clone();
         let mut resp = self.post_json(&url, body).await?;
 
         if !resp.status().is_success() {
@@ -253,31 +261,35 @@ impl Corrector for OpenAiCompatCorrector {
                 body = %error_body.chars().take(300).collect::<String>(),
                 "corrector request rejected"
             );
-            // A provider that rejects the thinking-suppression params with a
-            // 400 (adaptive-thinking models such as MiniMax M3.1) gets one
-            // retry without them; anything else — and a failed retry — is the
-            // caller's error to report.
-            if status == 400 {
-                if let Some(plain) = plain_body {
-                    resp = self.post_json(&url, plain).await?;
-                    if resp.status().is_success() {
-                        tracing::info!(
-                            model = %self.config.model,
-                            "corrector succeeded without thinking suppression (adaptive thinking model)"
-                        );
-                    } else {
-                        let retry_status = resp.status().as_u16();
-                        let retry_body = resp.text().await.unwrap_or_default();
-                        tracing::warn!(
-                            status = retry_status,
-                            model = %self.config.model,
-                            body = %retry_body.chars().take(300).collect::<String>(),
-                            "corrector retry without thinking suppression also rejected"
-                        );
-                        return Err(CorrectorError::ProviderRejected(retry_status));
-                    }
+            // One retry, only when the 400 names a parameter we can drop:
+            // thinking suppression (MiniMax M3.1) or legacy sampling
+            // (`max_tokens` / non-default `temperature`, as on GPT-6 Luna).
+            let retry_body = if status == 400 {
+                let mut retry = plain_body.unwrap_or_else(|| sent.clone());
+                if let Some(adapted) = adapt_legacy_sampling_rejection(&retry, &error_body) {
+                    retry = adapted;
+                }
+                (retry != sent).then_some(retry)
+            } else {
+                None
+            };
+            if let Some(retry_body) = retry_body {
+                resp = self.post_json(&url, retry_body).await?;
+                if resp.status().is_success() {
+                    tracing::info!(
+                        model = %self.config.model,
+                        "corrector succeeded after dropping rejected request parameters"
+                    );
                 } else {
-                    return Err(CorrectorError::ProviderRejected(status));
+                    let retry_status = resp.status().as_u16();
+                    let retry_body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        status = retry_status,
+                        model = %self.config.model,
+                        body = %retry_body.chars().take(300).collect::<String>(),
+                        "corrector retry after a rejected request also failed"
+                    );
+                    return Err(CorrectorError::ProviderRejected(retry_status));
                 }
             } else {
                 return Err(CorrectorError::ProviderRejected(status));
@@ -311,6 +323,68 @@ impl Corrector for OpenAiCompatCorrector {
             discarded_text: None,
         })
     }
+}
+
+/// GPT-5+, GPT-6, and o-series chat models. Local Ollama keeps `max_tokens`
+/// even when the pulled model uses one of these names.
+fn rejects_legacy_sampling(cfg: &OpenAiCompatConfig) -> bool {
+    !is_local_ollama(cfg) && openai_sampling_model(&cfg.model)
+}
+
+/// Model id stem, without an OpenRouter-style org prefix or an Ollama tag.
+fn model_stem(model: &str) -> &str {
+    let tail = model.trim().rsplit('/').next().unwrap_or(model).trim();
+    match tail.rsplit_once(':') {
+        Some((name, tag)) if !name.is_empty() && !tag.is_empty() => name,
+        _ => tail,
+    }
+}
+
+fn openai_sampling_model(model: &str) -> bool {
+    let stem = model_stem(model).to_ascii_lowercase();
+    stem.starts_with("gpt-5") || stem.starts_with("gpt-6") || is_o_series(&stem)
+}
+
+/// `o1`, `o3-mini`, `o4`. Names that merely start with "o" (`olmo`, `orca`) do not match.
+fn is_o_series(stem: &str) -> bool {
+    let Some(rest) = stem.strip_prefix('o') else {
+        return false;
+    };
+    let version = rest.split(['-', '.']).next().unwrap_or("");
+    !version.is_empty() && version.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Rewrite one rejected body when the provider names `max_tokens` or `temperature`.
+/// A `max_tokens` rejection also drops temperature: those models only allow the default.
+fn adapt_legacy_sampling_rejection(
+    body: &serde_json::Value,
+    error_body: &str,
+) -> Option<serde_json::Value> {
+    let lower = error_body.to_ascii_lowercase();
+    let rejects_max_tokens = body.get("max_tokens").is_some()
+        && lower.contains("max_tokens")
+        && (lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("max_completion_tokens"));
+    let rejects_temperature = body.get("temperature").is_some()
+        && lower.contains("temperature")
+        && (lower.contains("not support")
+            || lower.contains("unsupported")
+            || lower.contains("only the default"));
+    if !rejects_max_tokens && !rejects_temperature {
+        return None;
+    }
+    let mut next = body.clone();
+    let obj = next.as_object_mut()?;
+    if rejects_max_tokens {
+        if let Some(limit) = obj.remove("max_tokens") {
+            obj.insert("max_completion_tokens".to_string(), limit);
+        }
+        obj.remove("temperature");
+    } else if rejects_temperature {
+        obj.remove("temperature");
+    }
+    Some(next)
 }
 
 /// Local Ollama (any model): disable thinking chain for speed.
@@ -498,6 +572,43 @@ Hello world."#;
         assert!(inject_no_thinking_params(&plain_cfg, &mut plain, 256).is_empty());
     }
 
+    #[test]
+    fn sampling_mode_matches_openai_reasoning_ids_only() {
+        assert!(openai_sampling_model("gpt-6-luna"));
+        assert!(openai_sampling_model("OpenAI/gpt-6-sol"));
+        assert!(openai_sampling_model("gpt-5.4"));
+        assert!(openai_sampling_model("o3-mini"));
+        assert!(openai_sampling_model("o1"));
+        assert!(!openai_sampling_model("gpt-4o"));
+        assert!(!openai_sampling_model("gpt-4.1"));
+        assert!(!openai_sampling_model("gpt-4o-mini"));
+        assert!(!openai_sampling_model("qwen3.5:9b"));
+        assert!(!openai_sampling_model("MiniMax-M3.1-Flash"));
+        assert!(!rejects_legacy_sampling(&OpenAiCompatConfig::ollama(
+            "gpt-6-luna"
+        )));
+    }
+
+    #[test]
+    fn sampling_rejection_rewrites_the_body_the_provider_named() {
+        let body = json!({ "model": "custom", "temperature": 0.3, "max_tokens": 1024 });
+        let max_tokens = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+        let next = adapt_legacy_sampling_rejection(&body, max_tokens).unwrap();
+        assert!(next.get("max_tokens").is_none());
+        assert!(next.get("temperature").is_none());
+        assert_eq!(next["max_completion_tokens"], 1024);
+
+        let temperature = "Unsupported value: 'temperature' does not support 0.3 with this model. Only the default (1) value is supported.";
+        let next = adapt_legacy_sampling_rejection(&body, temperature).unwrap();
+        assert!(next.get("temperature").is_none());
+        assert_eq!(next["max_tokens"], 1024);
+
+        assert!(
+            adapt_legacy_sampling_rejection(&body, "thinking.type=disabled is not allowed")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn thinking_suppression_rejection_retries_once_without_it() {
         // First response mirrors MiniMax M3.1's adaptive-thinking rejection
@@ -562,6 +673,91 @@ Hello world."#;
             .unwrap_err();
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
+        assert!(matches!(err, CorrectorError::ProviderRejected(400)));
+    }
+
+    #[tokio::test]
+    async fn gpt6_luna_omits_legacy_sampling_on_the_first_request() {
+        let (base, server) = serve_once(
+            r#"{"choices":[{"message":{"content":"Let's test it."},"finish_reason":"stop"}]}"#,
+        );
+        let result = corrector_with(base, "gpt-6-luna")
+            .correct(request("测试一下", None))
+            .await
+            .unwrap();
+        let body = request_json(&server.join().unwrap());
+
+        assert_eq!(result.text, "Let's test it.");
+        assert_eq!(body["model"], "gpt-6-luna");
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+        assert_eq!(
+            body["max_completion_tokens"],
+            output_token_budget("测试一下")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_chat_model_still_sends_max_tokens_and_temperature() {
+        let (base, server) =
+            serve_once(r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#);
+        corrector_with(base, "gpt-4o")
+            .correct(request("hello", Some(64)))
+            .await
+            .unwrap();
+        let body = request_json(&server.join().unwrap());
+
+        assert_eq!(body["max_tokens"], 64);
+        let temperature = body["temperature"].as_f64().unwrap();
+        assert!(
+            (temperature - 0.3).abs() < 1e-6,
+            "temperature {temperature}"
+        );
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn unsupported_max_tokens_retries_once_without_legacy_sampling() {
+        // An unrecognized model id still hits the live rejection. The mock
+        // records both bodies so a 200-only fake server cannot hide this.
+        let (base, server) = serve_sequence(vec![
+            (
+                400,
+                r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.","param":"max_tokens","code":"unsupported_parameter"}}"#,
+            ),
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"Let's test it."},"finish_reason":"stop"}]}"#,
+            ),
+        ]);
+        let result = corrector_with(base, "custom-gateway-model")
+            .correct(request("测试一下", Some(128)))
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+
+        assert_eq!(result.text, "Let's test it.");
+        assert_eq!(requests.len(), 2);
+        let first = request_json(&requests[0]);
+        let second = request_json(&requests[1]);
+        assert_eq!(first["max_tokens"], 128);
+        assert!((first["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+        assert!(second.get("max_tokens").is_none());
+        assert!(second.get("temperature").is_none());
+        assert_eq!(second["max_completion_tokens"], 128);
+    }
+
+    #[tokio::test]
+    async fn unrelated_client_error_is_not_retried() {
+        let (base, server) =
+            serve_sequence(vec![(400, r#"{"error":{"message":"invalid prompt"}}"#)]);
+        let err = corrector_with(base, "gpt-4o")
+            .correct(request("hello", Some(32)))
+            .await
+            .unwrap_err();
+        let requests = server.join().unwrap();
+
+        assert_eq!(requests.len(), 1);
         assert!(matches!(err, CorrectorError::ProviderRejected(400)));
     }
 
@@ -668,6 +864,17 @@ Hello world."#;
             api_key: String::new(),
             model: "test-model".into(),
             engine_id,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap()
+    }
+
+    fn corrector_with(base_url: String, model: &str) -> OpenAiCompatCorrector {
+        OpenAiCompatCorrector::new(OpenAiCompatConfig {
+            base_url,
+            api_key: String::new(),
+            model: model.into(),
+            engine_id: CorrectorEngineId::OpenAiCompatible,
             timeout: Duration::from_secs(5),
         })
         .unwrap()
