@@ -21,8 +21,8 @@ import {
 import {
   copyToastLabel,
   PASTE_NOT_LANDED_NOTICE,
+  correctorFallbackKeptText,
   correctorFallbackNotice,
-  correctorFallbackReasonLabel,
   formatAsrEngineLabel,
 } from "./fallbackPresentation";
 import lumenMark from "./assets/product-icons/lumen-asr.svg";
@@ -5489,10 +5489,7 @@ function HistoryPanel({
             {correctorFallback && (
               <div className="history-corrector-fallback" role="status">
                 <strong>本次 AI 修订未采用</strong>
-                <span>
-                  {correctorFallbackReasonLabel(correctorFallbackReason)}
-                  。已保留基础整理文本，且没有再次调用大模型。
-                </span>
+                <span>{correctorFallbackKeptText(correctorFallbackReason)}</span>
               </div>
             )}
 

@@ -38,6 +38,26 @@ export function correctorFallbackNotice(reason?: string | null): string {
   return `识别完成，校对未应用：${correctorFallbackReasonLabel(reason)}`;
 }
 
+const PROVIDER_FAILURES = new Set([
+  "timeout",
+  "http",
+  "authentication",
+  "rate_limited",
+  "provider_client_error",
+  "provider_server_error",
+  "provider_rejected",
+  "malformed_response",
+]);
+
+/** History copy. Provider failures did call the model; integrity failures did not call it again. */
+export function correctorFallbackKeptText(reason?: string | null): string {
+  const label = correctorFallbackReasonLabel(reason);
+  if (reason && PROVIDER_FAILURES.has(reason)) {
+    return `${label}。已保留识别文本。`;
+  }
+  return `${label}。已保留基础整理文本，且没有再次调用大模型。`;
+}
+
 export function dictationDoneNotice(opts: {
   fallbackReason?: string | null;
   insertNotice?: string | null;

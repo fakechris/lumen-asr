@@ -1442,9 +1442,9 @@ pub async fn stop_and_transcribe_inner(
         notes.push("empty/dot ASR".into());
     }
     if matches!(intent, IntentSpec::Translate { .. }) && !correction.model_applied {
-        notes.push(format!(
-            "翻译未执行：模型未响应（{}）。请在「AI 修正」里确认 Ollama 模型名可用（当前机器常见 qwen3.5:9b）",
-            corrector_engine
+        notes.push(translate_not_applied_note(
+            &corrector_engine,
+            fallback_reason.as_deref(),
         ));
     }
 
@@ -2928,6 +2928,26 @@ pub(crate) fn show_transient_background_notice(
     true
 }
 
+/// Debug note when a translate hotkey kept the ASR text. Names the fallback
+/// reason. It does not suggest an Ollama model: cloud providers fail for
+/// other reasons, and the engine id is already in `engine`.
+fn translate_not_applied_note(engine: &str, reason: Option<&str>) -> String {
+    let why = match reason.unwrap_or("").trim() {
+        "" => "没有返回可用结果",
+        "authentication" => "鉴权失败",
+        "rate_limited" => "请求过于频繁",
+        "timeout" => "响应超时",
+        "provider_client_error" => "服务拒绝了请求",
+        "provider_server_error" => "服务暂时不可用",
+        "http" => "网络请求失败",
+        "empty_output" | "empty_after_sanitization" => "没有返回可用文本",
+        other => {
+            return format!("翻译未执行：没有采用模型结果（{other}，{engine}）。");
+        }
+    };
+    format!("翻译未执行：{why}（{engine}）。")
+}
+
 fn finish_with_transient_error(app: &AppHandle, message: String) {
     let notice_epoch = {
         let _transition = UI_TRANSITION
@@ -3355,6 +3375,22 @@ mod esc_cancel_tests {
         assert_eq!(value["escCancel"], true);
         let value = serde_json::to_value(DictationUiEvent::Cancelled).unwrap();
         assert_eq!(value["phase"], "cancelled");
+    }
+
+    #[test]
+    fn translate_failure_note_names_the_provider_reason() {
+        let note = translate_not_applied_note(
+            "openai:gpt-6-luna|medium:fallback",
+            Some("provider_client_error"),
+        );
+        assert_eq!(
+            note,
+            "翻译未执行：服务拒绝了请求（openai:gpt-6-luna|medium:fallback）。"
+        );
+        assert!(!note.contains("Ollama"));
+        assert!(!note.contains("qwen"));
+        let rate = translate_not_applied_note("minimax:MiniMax-M3.1-Flash", Some("rate_limited"));
+        assert!(rate.contains("请求过于频繁"));
     }
 
     #[test]
