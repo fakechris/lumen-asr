@@ -2517,6 +2517,7 @@ dependencies = [
  "lumen-eval",
  "lumen-identity",
  "lumen-inject",
+ "lumen-llm-settings",
  "lumen-meeting",
  "lumen-platform 0.1.0",
  "lumen-platform-macos 0.1.0",
@@ -2704,6 +2705,15 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "lumen-llm-settings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

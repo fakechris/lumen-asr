@@ -2305,6 +2305,18 @@ function RecordPanel({
 }
 
 /** Short human label for the current translation style, used in the hint line. */
+function mergeModelChoices(live: string[], suggestions: string[]): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const name of [...live, ...suggestions]) {
+    const trimmed = name.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    merged.push(trimmed);
+  }
+  return merged;
+}
+
 function styleLabel(preset: string, custom: string): string {
   switch (preset) {
     case "formal":
@@ -2343,6 +2355,9 @@ function SettingsPanel({
   const [model, setModel] = useState("qwen3.5:9b");
   const [apiKey, setApiKey] = useState("");
   const [timeoutSecs, setTimeoutSecs] = useState(60);
+  const [profileId, setProfileId] = useState("");
+  const [profileName, setProfileName] = useState("");
+  const [liveModels, setLiveModels] = useState<string[] | null>(null);
   const [llmPresets, setLlmPresets] = useState<
     {
       id: string;
@@ -2570,6 +2585,9 @@ function SettingsPanel({
         setProvider(c.provider);
         setBaseUrl(c.baseUrl);
         setModel(c.model);
+        setProfileId(c.activeProfileId || "");
+        setProfileName(c.profileName || "");
+        setLiveModels(null);
         setTimeoutSecs(c.timeoutSecs);
         setCleanup(c.cleanup || "medium");
         setStyle(c.style || "neutral");
@@ -2713,12 +2731,16 @@ function SettingsPanel({
         polish,
         customEnabled,
         customInstruction,
+        profileAction: "update",
+        profileName: profileName.trim() || undefined,
       };
       if (apiKey.trim()) {
         input.apiKey = apiKey.trim();
       }
       const c = await api.saveCorrectorConfig(input);
       setCfg(c);
+      setProfileId(c.activeProfileId || "");
+      setProfileName(c.profileName || profileName);
       delete cleanupDrafts.current[c.cleanupProfile || "default"];
       setCleanup(c.cleanup || cleanup);
       setStyle(c.style || style);
@@ -2731,6 +2753,117 @@ function SettingsPanel({
       setApiKey("");
       onSaved();
       setProbe("已保存");
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  function applyProfile(c: CorrectorStatus) {
+    setCfg(c);
+    setProfileId(c.activeProfileId || "");
+    setProfileName(c.profileName || "");
+    setProvider(c.provider);
+    setBaseUrl(c.baseUrl);
+    setModel(c.model);
+    setTimeoutSecs(c.timeoutSecs);
+    setEnabled(c.enabled);
+    setUseCapturedContext(c.useCapturedContext);
+    setApiKey("");
+    setLiveModels(null);
+  }
+
+  async function switchProfile(nextId: string) {
+    if (!cfg || !nextId || nextId === profileId) return;
+    onBusy(true);
+    onError(null);
+    try {
+      const input: Parameters<typeof api.saveCorrectorConfig>[0] = {
+        enabled,
+        useCapturedContext,
+        provider,
+        baseUrl,
+        model,
+        timeoutSecs,
+        profileAction: "switch",
+        profileId: nextId,
+        profileName: profileName.trim() || undefined,
+      };
+      if (apiKey.trim()) input.apiKey = apiKey.trim();
+      applyProfile(await api.saveCorrectorConfig(input));
+      setProbe("已切换模型配置");
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  async function saveProfileAsNew() {
+    if (!cfg) return;
+    onBusy(true);
+    onError(null);
+    try {
+      const input: Parameters<typeof api.saveCorrectorConfig>[0] = {
+        enabled,
+        useCapturedContext,
+        provider,
+        baseUrl,
+        model,
+        timeoutSecs,
+        profileAction: "create",
+        profileName: profileName.trim() || undefined,
+      };
+      if (apiKey.trim()) input.apiKey = apiKey.trim();
+      applyProfile(await api.saveCorrectorConfig(input));
+      setProbe("已另存为新配置");
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  async function deleteProfile() {
+    if (!cfg || (cfg.profiles?.length ?? 0) <= 1) return;
+    const name = profileName.trim() || "这份配置";
+    if (!window.confirm(`删除模型配置「${name}」？它的 API Key 会一并删除。`)) {
+      return;
+    }
+    onBusy(true);
+    onError(null);
+    try {
+      applyProfile(
+        await api.saveCorrectorConfig({
+          profileAction: "delete",
+          profileId,
+        }),
+      );
+      setProbe("已删除模型配置");
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  async function refreshModels() {
+    onBusy(true);
+    onError(null);
+    setProbe("");
+    try {
+      const models = await api.listProviderModels({
+        baseUrl,
+        provider,
+        apiKey: apiKey.trim() || undefined,
+      });
+      setLiveModels(models);
+      setProbe(
+        models.length
+          ? `已刷新 ${models.length} 个模型`
+          : "这个地址没有返回模型，仍可手写模型名",
+      );
     } catch (e) {
       onError(String(e));
     } finally {
@@ -2786,6 +2919,10 @@ function SettingsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const presetModels = llmPresets.find((item) => item.id === provider)?.models ?? [];
+  const modelChoices = liveModels
+    ? mergeModelChoices(liveModels, presetModels)
+    : presetModels;
   const settingsTabs: { id: typeof settingsTab; label: string; hint: string }[] = [
     { id: "speech", label: "语音识别", hint: "听写/会议引擎 · 凭据 · 实时" },
     { id: "meeting", label: "会议", hint: "检测 · 格式 · 纪要 · 看护" },
@@ -4353,6 +4490,37 @@ function SettingsPanel({
           />
         )}
         <div className="form-row" style={{ marginBottom: 10, marginTop: 12 }}>
+          <label className="form-label">配置</label>
+          <select
+            className="input"
+            value={profileId}
+            disabled={busy || !cfg}
+            onChange={(e) => void switchProfile(e.target.value)}
+          >
+            {(cfg?.profiles?.length
+              ? cfg.profiles
+              : [{ id: profileId || "default", name: profileName || "默认配置", provider, baseUrl, model }]
+            ).map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.model ? `${item.name || item.provider} · ${item.model}` : item.name || item.provider}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="form-row">
+          <label className="form-label">名称</label>
+          <input
+            className="input"
+            value={profileName}
+            disabled={busy}
+            onChange={(e) => setProfileName(e.target.value)}
+            placeholder="例如 MiniMax 翻译"
+          />
+        </div>
+        <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
+          每份配置各自记住服务商、地址、模型和密钥，可以来回切换。
+        </p>
+        <div className="form-row" style={{ marginBottom: 10, marginTop: 12 }}>
           <label className="form-label">
             Provider
           </label>
@@ -4363,6 +4531,7 @@ function SettingsPanel({
             onChange={(e) => {
               const id = e.target.value;
               setProvider(id);
+              setLiveModels(null);
               const p = llmPresets.find((x) => x.id === id);
               if (p) {
                 if (p.baseUrl) setBaseUrl(p.baseUrl);
@@ -4413,12 +4582,25 @@ function SettingsPanel({
             placeholder="qwen3.5:9b"
             list="llm-model-list"
           />
+          <button
+            type="button"
+            className="btn ghost"
+            disabled={busy || provider === "none" || !baseUrl.trim()}
+            onClick={() => void refreshModels()}
+          >
+            刷新
+          </button>
           <datalist id="llm-model-list">
-            {(llmPresets.find((p) => p.id === provider)?.models || []).map((m) => (
+            {modelChoices.map((m) => (
               <option key={m} value={m} />
             ))}
           </datalist>
         </div>
+        <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
+          {liveModels
+            ? `已从当前地址拉到 ${liveModels.length} 个模型。手写的模型名会保留，即使不在列表里。`
+            : "下拉是内置建议。点刷新，按这个服务商现在实际提供的模型更新。"}
+        </p>
         <div className="form-row">
           <label className="form-label">
             API Key
@@ -4453,6 +4635,22 @@ function SettingsPanel({
         <div className="actions">
           <button type="button" className="btn" disabled={busy || !cfg} onClick={() => void save()}>
             保存
+          </button>
+          <button
+            type="button"
+            className="btn ghost"
+            disabled={busy || !cfg}
+            onClick={() => void saveProfileAsNew()}
+          >
+            另存为新配置
+          </button>
+          <button
+            type="button"
+            className="btn ghost"
+            disabled={busy || (cfg?.profiles?.length ?? 0) <= 1}
+            onClick={() => void deleteProfile()}
+          >
+            删除这份配置
           </button>
           <button
             type="button"
@@ -5034,6 +5232,8 @@ function HistoryPanel({
     : null;
   const pipelineAsrText = resultAttempt?.asr_raw || selected?.asr_raw || "";
   const pipelineCorrectedText = resultAttempt?.corrected ?? selected?.corrected ?? "";
+  const pipelineCandidate =
+    resultAttempt?.pipeline_metrics.corrector_candidate?.trim() ?? "";
 
   return (
     <div className="split history-layout">
@@ -5386,6 +5586,12 @@ function HistoryPanel({
                       <div className="field-label">ASR 原始转写</div>
                       <pre className="field-value">{pipelineAsrText || "—"}</pre>
                     </div>
+                    {pipelineCandidate && (
+                      <div>
+                        <div className="field-label">AI 修订结果（未采用）</div>
+                        <pre className="field-value">{pipelineCandidate}</pre>
+                      </div>
+                    )}
                     {pipelineCorrectedText &&
                       (correctorFallback || pipelineCorrectedText !== pipelineAsrText) && (
                       <div>

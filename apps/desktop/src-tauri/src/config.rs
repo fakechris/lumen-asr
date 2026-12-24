@@ -1,5 +1,6 @@
 //! App settings persisted as TOML under Application Support.
 
+use lumen_llm_settings::{Endpoint, LlmProfile, LlmProfileBook};
 use lumen_platform::default_config_path;
 
 use crate::secret_store::{self, LoadOutcome, SecretSlot, SecretStore, SecretSync, SlotSync};
@@ -875,11 +876,52 @@ pub struct CorrectorConfig {
     pub model: String,
     pub api_key: String,
     pub timeout_secs: u64,
+    /// Saved endpoints. Empty on old files; [`CorrectorConfig::ensure_profiles`]
+    /// copies `provider` / `base_url` / `model` into one profile named `default`.
+    ///
+    /// This default is the field's empty list, not [`CorrectorConfig::default`].
+    /// The struct default already builds a profile from `LUMEN_CORRECTOR_MODEL`.
+    /// A file that predates profiles would otherwise keep that model and then
+    /// overwrite the model it had actually stored.
+    #[serde(default)]
+    pub profiles: Vec<LlmProfile>,
+    /// Id of the profile projected onto `provider` / `base_url` / `model`.
+    pub active_profile_id: String,
+    /// Which profile owns the key currently in `api_key`. Empty means the
+    /// legacy unmarked key, treated as the active profile's. A degraded
+    /// switch leaves the outgoing profile's id here so that key is not sent
+    /// to the profile that is now active.
+    pub api_key_profile: String,
+    /// `0` until the unscoped `corrector-api-key` item has been copied into
+    /// the active profile's slot.
+    pub key_slot_version: u32,
+    /// Keys for profiles that are not active. Written to the file only when
+    /// the credential store refuses them. With a store, each entry is copied
+    /// into `corrector-api-key-<id>` and then omitted from the file.
+    pub parked_keys: Vec<ParkedCorrectorKey>,
+}
+
+/// A non-active profile's API key, kept beside the config when no credential
+/// store is available.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ParkedCorrectorKey {
+    pub profile_id: String,
+    pub api_key: String,
+}
+
+impl Default for ParkedCorrectorKey {
+    fn default() -> Self {
+        Self {
+            profile_id: String::new(),
+            api_key: String::new(),
+        }
+    }
 }
 
 impl Default for CorrectorConfig {
     fn default() -> Self {
-        Self {
+        let mut cfg = Self {
             enabled: true,
             use_captured_context: false,
             provider: "ollama".into(),
@@ -887,7 +929,67 @@ impl Default for CorrectorConfig {
             model: std::env::var("LUMEN_CORRECTOR_MODEL").unwrap_or_else(|_| "qwen3.5:9b".into()),
             api_key: std::env::var("LUMEN_CORRECTOR_API_KEY").unwrap_or_default(),
             timeout_secs: 60,
+            profiles: Vec::new(),
+            active_profile_id: String::new(),
+            api_key_profile: String::new(),
+            key_slot_version: 0,
+            parked_keys: Vec::new(),
+        };
+        cfg.ensure_profiles();
+        if !cfg.api_key.is_empty() {
+            cfg.api_key_profile = cfg.active_profile_id.clone();
         }
+        cfg
+    }
+}
+
+impl CorrectorConfig {
+    /// The key the corrector may send. A key parked for another profile
+    /// stays in the field so it is not lost, and is not returned here.
+    pub fn effective_api_key(&self) -> String {
+        if self.key_owned_by_active() {
+            self.api_key.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        !self.effective_api_key().trim().is_empty()
+    }
+
+    pub fn key_owned_by_active(&self) -> bool {
+        let marker = self.api_key_profile.trim();
+        marker.is_empty() || marker == self.active_profile_id.trim()
+    }
+
+    /// Seed one profile from the single-slot fields when an old config has
+    /// none, and point `active_profile_id` at a profile that exists.
+    /// Does not copy a profile back onto the fields; load does that separately
+    /// so an in-progress edit is not overwritten.
+    pub fn ensure_profiles(&mut self) -> bool {
+        let before = (self.profiles.clone(), self.active_profile_id.clone());
+        let book = LlmProfileBook::ensure(
+            std::mem::take(&mut self.profiles),
+            std::mem::take(&mut self.active_profile_id),
+            Endpoint {
+                provider: self.provider.clone(),
+                base_url: self.base_url.clone(),
+                model: self.model.clone(),
+            },
+            "default",
+        );
+        self.profiles = book.profiles;
+        self.active_profile_id = book.active_id;
+        self.parked_keys
+            .retain(|key| key.profile_id != self.active_profile_id && !key.api_key.is_empty());
+        before != (self.profiles.clone(), self.active_profile_id.clone())
+    }
+
+    pub fn active_profile(&self) -> Option<&LlmProfile> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == self.active_profile_id)
     }
 }
 
@@ -1129,9 +1231,12 @@ impl AppConfig {
                     ensure_default_intents(&mut c.hotkey);
                     c.asr.migrate_legacy_model_dir();
                     let mut needs_save = c.apply_platform_fallbacks();
+                    needs_save |= c.ensure_llm_profiles();
+                    needs_save |= c.adopt_active_llm_profile();
                     if let Some(store) = store {
                         needs_save |= c.load_secrets(store);
                         needs_save |= c.migrate_asr_key_slot(store);
+                        needs_save |= c.migrate_corrector_key_slot(store);
                     }
                     if needs_save {
                         if let Err(error) = c.save_with(path, store) {
@@ -1158,14 +1263,18 @@ impl AppConfig {
             // variant ever appears in the active set, the legacy one is the
             // migration's read source.
             SecretSlot::AsrApiKey { .. } | SecretSlot::AsrApiKeyLegacy => &self.asr.api_key,
-            SecretSlot::CorrectorApiKey => &self.corrector.api_key,
+            SecretSlot::CorrectorApiKey { .. } | SecretSlot::CorrectorApiKeyLegacy => {
+                &self.corrector.api_key
+            }
         }
     }
 
     fn secret_field(&mut self, slot: &SecretSlot) -> &mut String {
         match slot {
             SecretSlot::AsrApiKey { .. } | SecretSlot::AsrApiKeyLegacy => &mut self.asr.api_key,
-            SecretSlot::CorrectorApiKey => &mut self.corrector.api_key,
+            SecretSlot::CorrectorApiKey { .. } | SecretSlot::CorrectorApiKeyLegacy => {
+                &mut self.corrector.api_key
+            }
         }
     }
 
@@ -1185,10 +1294,15 @@ impl AppConfig {
     /// actually using: an ASR slot scoped to a provider the user has since
     /// switched away from must not overwrite the current provider's field.
     fn slot_is_active(&self, slot: &SecretSlot) -> bool {
-        let SecretSlot::AsrApiKey { provider } = slot else {
-            return true;
-        };
-        provider.as_ref() == self.asr.provider.trim().to_ascii_lowercase()
+        match slot {
+            SecretSlot::AsrApiKey { provider } => {
+                provider.as_ref() == self.asr.provider.trim().to_ascii_lowercase()
+            }
+            SecretSlot::CorrectorApiKey { profile_id } => {
+                profile_id.as_ref() == self.corrector.active_profile_id.trim()
+            }
+            SecretSlot::AsrApiKeyLegacy | SecretSlot::CorrectorApiKeyLegacy => false,
+        }
     }
 
     /// Fill one credential from a retried keychain read. Only a slot whose
@@ -1215,6 +1329,9 @@ impl AppConfig {
         if let SecretSlot::AsrApiKey { provider } = &slot {
             self.asr.api_key_provider = provider.as_ref().to_owned();
         }
+        if let SecretSlot::CorrectorApiKey { profile_id } = &slot {
+            self.corrector.api_key_profile = profile_id.as_ref().to_owned();
+        }
         self.secrets.set(&slot, SlotSync::Known(value.to_owned()));
         true
     }
@@ -1239,13 +1356,11 @@ impl AppConfig {
     fn load_secrets(&mut self, store: &dyn SecretStore) -> bool {
         let sync = self.secrets.clone();
         let mut migrated = false;
-        for slot in SecretSlot::active(&self.asr.provider) {
-            // A key still owned by the outgoing provider (degraded switch)
-            // must not be written into — nor replaced from — the current
-            // provider's slot; it stays parked in the file's field.
-            if matches!(slot, SecretSlot::AsrApiKey { .. })
-                && !self.asr_key_owned_by_current_provider()
-            {
+        for slot in self.active_secret_slots() {
+            // A key still owned by the outgoing provider or profile (degraded
+            // switch) must not be written into — nor replaced from — the
+            // current slot; it stays parked in the file's field.
+            if self.secret_is_parked_foreign(&slot) {
                 continue;
             }
             let field = self.secret_field(&slot);
@@ -1499,6 +1614,375 @@ impl AppConfig {
         }
     }
 
+    fn active_secret_slots(&self) -> Vec<SecretSlot> {
+        SecretSlot::active(&self.asr.provider, &self.corrector.active_profile_id)
+    }
+
+    fn secret_is_parked_foreign(&self, slot: &SecretSlot) -> bool {
+        match slot {
+            SecretSlot::AsrApiKey { .. } => !self.asr_key_owned_by_current_provider(),
+            SecretSlot::CorrectorApiKey { .. } => !self.corrector.key_owned_by_active(),
+            SecretSlot::AsrApiKeyLegacy | SecretSlot::CorrectorApiKeyLegacy => false,
+        }
+    }
+
+    pub(crate) fn ensure_llm_profiles(&mut self) -> bool {
+        self.corrector.ensure_profiles()
+    }
+
+    /// Make `provider` / `base_url` / `model` follow the active profile.
+    fn adopt_active_llm_profile(&mut self) -> bool {
+        let Some(active) = self.corrector.active_profile().cloned() else {
+            return false;
+        };
+        if self.corrector.provider == active.provider
+            && self.corrector.base_url == active.base_url
+            && self.corrector.model == active.model
+        {
+            return false;
+        }
+        self.corrector.provider = active.provider;
+        self.corrector.base_url = active.base_url;
+        self.corrector.model = active.model;
+        true
+    }
+
+    /// Copy the live endpoint fields onto the active profile.
+    pub(crate) fn sync_active_profile_from_fields(&mut self, name: Option<String>) {
+        self.ensure_llm_profiles();
+        let endpoint = Endpoint {
+            provider: self.corrector.provider.clone(),
+            base_url: self.corrector.base_url.clone(),
+            model: self.corrector.model.clone(),
+        };
+        let mut book = self.profile_book();
+        if book.write_active(endpoint, name.as_deref()).is_ok() {
+            self.corrector.profiles = book.profiles;
+        }
+    }
+
+    fn profile_book(&self) -> LlmProfileBook {
+        LlmProfileBook {
+            profiles: self.corrector.profiles.clone(),
+            active_id: self.corrector.active_profile_id.clone(),
+        }
+    }
+
+    fn corrector_key_owner(&self) -> String {
+        let marker = self.corrector.api_key_profile.trim();
+        if marker.is_empty() {
+            self.corrector.active_profile_id.clone()
+        } else {
+            marker.to_string()
+        }
+    }
+
+    fn stash_parked_key(&mut self, profile_id: &str, api_key: &str) {
+        let profile_id = profile_id.trim();
+        if profile_id.is_empty() {
+            return;
+        }
+        self.corrector
+            .parked_keys
+            .retain(|key| key.profile_id != profile_id);
+        if !api_key.is_empty() {
+            self.corrector.parked_keys.push(ParkedCorrectorKey {
+                profile_id: profile_id.to_string(),
+                api_key: api_key.to_string(),
+            });
+        }
+    }
+
+    fn take_parked_key(&mut self, profile_id: &str) -> String {
+        let profile_id = profile_id.trim();
+        if let Some(index) = self
+            .corrector
+            .parked_keys
+            .iter()
+            .position(|key| key.profile_id == profile_id)
+        {
+            return self.corrector.parked_keys.remove(index).api_key;
+        }
+        String::new()
+    }
+
+    fn project_active_profile(&mut self) {
+        if let Some(active) = self.corrector.active_profile().cloned() {
+            self.corrector.provider = active.provider;
+            self.corrector.base_url = active.base_url;
+            self.corrector.model = active.model;
+        }
+    }
+
+    /// One-time copy of the unscoped `corrector-api-key` item into the active
+    /// profile's slot. A failing read leaves the version at 0 so the next
+    /// launch tries again instead of abandoning the key.
+    fn migrate_corrector_key_slot(&mut self, store: &dyn SecretStore) -> bool {
+        if self.corrector.key_slot_version >= 1 {
+            return false;
+        }
+        self.ensure_llm_profiles();
+        let slot = SecretSlot::corrector(&self.corrector.active_profile_id);
+        match store.get(slot.clone()) {
+            Ok(Some(_)) => {
+                self.corrector.key_slot_version = 1;
+                true
+            }
+            Ok(None) => match store.get(SecretSlot::CorrectorApiKeyLegacy) {
+                Ok(Some(legacy)) if !legacy.is_empty() => match store.set(slot.clone(), &legacy) {
+                    Ok(()) => {
+                        tracing::info!(
+                            account = %slot.account(),
+                            "legacy corrector-api-key item migrated into the profile slot"
+                        );
+                        if self.corrector.api_key.is_empty() {
+                            self.corrector.api_key = legacy.clone();
+                            self.corrector.api_key_profile =
+                                self.corrector.active_profile_id.clone();
+                            self.secrets.set(&slot, SlotSync::Known(legacy));
+                        }
+                        self.corrector.key_slot_version = 1;
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            account = %slot.account(),
+                            %error,
+                            "corrector key slot migration write failed; retrying next launch"
+                        );
+                        false
+                    }
+                },
+                Ok(_) => {
+                    self.corrector.key_slot_version = 1;
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "legacy corrector-api-key read failed; slot migration retries next launch"
+                    );
+                    false
+                }
+            },
+            Err(error) => {
+                tracing::warn!(
+                    account = %slot.account(),
+                    %error,
+                    "corrector key slot migration read failed; retrying next launch"
+                );
+                false
+            }
+        }
+    }
+
+    /// Request-path completion of a pending corrector key migration. Same
+    /// rule as the ASR legacy item: the unscoped key authenticated whatever
+    /// endpoint was configured, so it belongs to the profile that was active.
+    pub fn adopt_legacy_corrector_key(
+        &mut self,
+        store: &dyn SecretStore,
+        legacy: &str,
+    ) -> Option<String> {
+        if self.corrector.key_slot_version != 0
+            || !self.corrector.api_key_profile.trim().is_empty()
+            || !self.corrector.api_key.trim().is_empty()
+            || legacy.trim().is_empty()
+        {
+            return None;
+        }
+        self.ensure_llm_profiles();
+        let slot = SecretSlot::corrector(&self.corrector.active_profile_id);
+        if !matches!(store.get(slot.clone()), Ok(None)) {
+            return None;
+        }
+        let legacy = legacy.to_owned();
+        store.set(slot.clone(), &legacy).ok()?;
+        self.corrector.api_key = legacy.clone();
+        self.corrector.api_key_profile = self.corrector.active_profile_id.clone();
+        self.corrector.key_slot_version = 1;
+        self.secrets.set(&slot, SlotSync::Known(legacy.clone()));
+        tracing::info!(
+            account = %slot.account(),
+            "legacy corrector-api-key adopted into the profile slot on first use"
+        );
+        Some(legacy)
+    }
+
+    /// Switch the active endpoint profile. Each profile's key stays in its
+    /// own slot. With no credential store the keys swap through `parked_keys`.
+    /// A store that refuses the outgoing key keeps that key in the field and
+    /// marks its owner, so it is never sent to the profile that is now active.
+    pub(crate) fn switch_llm_profile(
+        &mut self,
+        target_id: &str,
+        store: Option<&dyn SecretStore>,
+    ) -> Result<(), String> {
+        self.ensure_llm_profiles();
+        let target_id = target_id.trim();
+        if !self
+            .corrector
+            .profiles
+            .iter()
+            .any(|profile| profile.id == target_id)
+        {
+            return Err("没有这份模型配置".into());
+        }
+        if target_id == self.corrector.active_profile_id {
+            self.project_active_profile();
+            return Ok(());
+        }
+        let owner = self.corrector_key_owner();
+        let current = self.corrector.api_key.clone();
+        let Some(store) = store else {
+            self.stash_parked_key(&owner, &current);
+            let incoming = self.take_parked_key(target_id);
+            self.corrector.api_key = incoming;
+            self.corrector.api_key_profile = target_id.to_string();
+            self.corrector.active_profile_id = target_id.to_string();
+            self.project_active_profile();
+            return Ok(());
+        };
+        let old_slot = SecretSlot::corrector(&owner);
+        if !secret_store::save_slot(store, &self.secrets, old_slot.clone(), &current) {
+            tracing::warn!(
+                account = %old_slot.account(),
+                "could not persist the outgoing profile's key; keeping it in the config field"
+            );
+            self.corrector.api_key_profile = if current.trim().is_empty() {
+                target_id.to_string()
+            } else {
+                owner
+            };
+            self.corrector.active_profile_id = target_id.to_string();
+            self.project_active_profile();
+            return Ok(());
+        }
+        self.stash_parked_key(&owner, &current);
+        self.corrector.active_profile_id = target_id.to_string();
+        self.corrector.api_key_profile = target_id.to_string();
+        let new_slot = SecretSlot::corrector(target_id);
+        match store.get(new_slot.clone()) {
+            Ok(stored) => {
+                let mut value = stored.unwrap_or_default();
+                if value.is_empty() {
+                    value = self.take_parked_key(target_id);
+                } else {
+                    self.corrector
+                        .parked_keys
+                        .retain(|key| key.profile_id != target_id);
+                }
+                self.corrector.api_key = value.clone();
+                self.secrets.set(&new_slot, SlotSync::Known(value));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    account = %new_slot.account(),
+                    %error,
+                    "could not read the incoming profile's key; continuing without it"
+                );
+                let parked = self.take_parked_key(target_id);
+                if parked.is_empty() {
+                    self.corrector.api_key.clear();
+                    self.secrets.set(&new_slot, SlotSync::Unknown);
+                } else {
+                    self.corrector.api_key = parked;
+                    self.secrets.set(&new_slot, SlotSync::Unknown);
+                }
+            }
+        }
+        self.project_active_profile();
+        Ok(())
+    }
+
+    /// Append a profile and make it active. The previous profile keeps the
+    /// endpoint it already had. Its key is parked first; if the store refuses
+    /// that write, nothing is added.
+    pub(crate) fn add_llm_profile(
+        &mut self,
+        profile: LlmProfile,
+        api_key: String,
+        store: Option<&dyn SecretStore>,
+    ) -> Result<(), String> {
+        self.ensure_llm_profiles();
+        let mut book = self.profile_book();
+        book.insert(profile.clone()).map_err(|error| match error {
+            lumen_llm_settings::ProfileError::DuplicateId => "这份配置已经存在".to_string(),
+            lumen_llm_settings::ProfileError::InvalidId => "配置 id 无效".to_string(),
+            other => other.to_string(),
+        })?;
+        let owner = self.corrector_key_owner();
+        let current = self.corrector.api_key.clone();
+        if let Some(store) = store {
+            let slot = SecretSlot::corrector(&owner);
+            if !secret_store::save_slot(store, &self.secrets, slot, &current) {
+                return Err("当前配置的 API Key 没能写入钥匙串，没有新建配置。".into());
+            }
+        }
+        if owner != profile.id {
+            self.stash_parked_key(&owner, &current);
+        }
+        self.corrector.profiles = book.profiles;
+        self.corrector.active_profile_id = profile.id.clone();
+        self.corrector.provider = profile.provider;
+        self.corrector.base_url = profile.base_url;
+        self.corrector.model = profile.model;
+        self.corrector.api_key = api_key;
+        self.corrector.api_key_profile = profile.id;
+        Ok(())
+    }
+
+    /// Remove a profile and its key. The last profile stays. Removing the
+    /// active one first switches to the neighbor, and aborts if that switch
+    /// cannot put the current key away.
+    pub(crate) fn delete_llm_profile(
+        &mut self,
+        id: &str,
+        store: Option<&dyn SecretStore>,
+    ) -> Result<(), String> {
+        self.ensure_llm_profiles();
+        let id = id.trim();
+        let mut book = self.profile_book();
+        let was_active = book.active_id == id;
+        book.delete(id).map_err(|error| match error {
+            lumen_llm_settings::ProfileError::LastProfile => "至少保留一份模型配置".to_string(),
+            lumen_llm_settings::ProfileError::Missing => "没有这份模型配置".to_string(),
+            other => other.to_string(),
+        })?;
+        let successor = book.active_id.clone();
+        if was_active && successor != id {
+            if let Some(store) = store {
+                let owner = self.corrector_key_owner();
+                let current = self.corrector.api_key.clone();
+                if !current.trim().is_empty()
+                    && !secret_store::save_slot(
+                        store,
+                        &self.secrets,
+                        SecretSlot::corrector(&owner),
+                        &current,
+                    )
+                {
+                    return Err("当前配置的 API Key 没能写入钥匙串，没有删除。".into());
+                }
+            }
+            self.switch_llm_profile(&successor, store)?;
+        }
+        self.corrector.profiles.retain(|profile| profile.id != id);
+        self.corrector
+            .parked_keys
+            .retain(|key| key.profile_id != id);
+        if let Some(store) = store {
+            if let Err(error) = store.delete(SecretSlot::corrector(id)) {
+                tracing::warn!(%error, "could not delete the removed profile's key");
+            }
+        }
+        if self.corrector.active_profile_id == id {
+            self.corrector.active_profile_id = successor;
+            self.project_active_profile();
+        }
+        Ok(())
+    }
+
     pub fn save(&self) -> Result<(), String> {
         self.save_with(&default_config_path(), secret_store::platform_store())
     }
@@ -1512,21 +1996,33 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        // Load treats the active profile as the endpoint. Copy the live fields
+        // onto it before writing, or the next launch puts the previous model back.
+        let mut persisted = self.clone();
+        persisted.sync_active_profile_from_fields(None);
         let Some(store) = store else {
-            let s = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+            let s = toml::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
             return write_private(path, s.as_bytes());
         };
         // Write the file first, without keys: if that fails the Keychain is
         // left untouched, so a stale plaintext key in the old file can never
         // be migrated over a newer Keychain value on the next load.
-        let mut on_disk = self.clone();
-        for slot in SecretSlot::active(&self.asr.provider) {
-            if matches!(slot, SecretSlot::AsrApiKey { .. })
-                && !self.asr_key_owned_by_current_provider()
-            {
-                // The field parks the outgoing provider's key; it stays in
-                // the file (like any key the store refused) instead of being
-                // cleared and mis-filed under the current provider.
+        let mut on_disk = persisted;
+        let parked: Vec<ParkedCorrectorKey> = self
+            .corrector
+            .parked_keys
+            .iter()
+            .filter(|key| {
+                key.profile_id != self.corrector.active_profile_id && !key.api_key.is_empty()
+            })
+            .cloned()
+            .collect();
+        on_disk.corrector.parked_keys.clear();
+        for slot in self.active_secret_slots() {
+            if self.secret_is_parked_foreign(&slot) {
+                // The field parks the outgoing owner’s key; it stays in the
+                // file instead of being cleared and mis-filed under the
+                // current slot.
                 continue;
             }
             on_disk.secret_field(&slot).clear();
@@ -1537,12 +2033,8 @@ impl AppConfig {
         // Then sync the Keychain; any key it refuses goes back into the file so
         // it is never lost.
         let mut kept_plaintext = false;
-        for slot in SecretSlot::active(&self.asr.provider) {
-            if matches!(slot, SecretSlot::AsrApiKey { .. })
-                && !self.asr_key_owned_by_current_provider()
-            {
-                // Never write the parked foreign key into the current
-                // provider's slot; it stays in the file.
+        for slot in self.active_secret_slots() {
+            if self.secret_is_parked_foreign(&slot) {
                 kept_plaintext = true;
                 continue;
             }
@@ -1551,6 +2043,24 @@ impl AppConfig {
                 let field = on_disk.secret_field(&slot);
                 std::mem::swap(field, &mut value);
                 kept_plaintext = true;
+            }
+        }
+        for key in parked {
+            let slot = SecretSlot::corrector(&key.profile_id);
+            // Parked profiles do not share the active slot's sync record:
+            // writing them through `save_slot` would treat another profile's
+            // last-known value as this one's.
+            match store.set(slot, &key.api_key) {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        profile_id = %key.profile_id,
+                        %error,
+                        "keychain write failed; keeping the parked API key in the config file"
+                    );
+                    on_disk.corrector.parked_keys.push(key);
+                    kept_plaintext = true;
+                }
             }
         }
         if kept_plaintext {
@@ -1663,8 +2173,11 @@ mod tests {
         // Known(empty) — the user cleared the key on purpose — must not be
         // resurrected by a retry.
         let mut cleared = AppConfig::default();
-        cleared.set_secret_sync(SecretSlot::CorrectorApiKey, SlotSync::Known(String::new()));
-        assert!(!cleared.set_secret_from_retry(SecretSlot::CorrectorApiKey, "sk-ghost"));
+        cleared.set_secret_sync(
+            SecretSlot::corrector("default"),
+            SlotSync::Known(String::new()),
+        );
+        assert!(!cleared.set_secret_from_retry(SecretSlot::corrector("default"), "sk-ghost"));
         assert_eq!(cleared.corrector.api_key, "");
 
         // An empty recovery value never writes anything.
@@ -1697,12 +2210,12 @@ mod tests {
 
         // A read that succeeds but finds nothing settles the slot as known
         // and empty; the loop stops polling and a later key cannot appear.
-        cfg.mark_secret_absent(SecretSlot::CorrectorApiKey);
+        cfg.mark_secret_absent(SecretSlot::corrector("default"));
         assert_eq!(
-            cfg.secrets.get(&SecretSlot::CorrectorApiKey),
+            cfg.secrets.get(&SecretSlot::corrector("default")),
             SlotSync::Known(String::new())
         );
-        assert!(!cfg.set_secret_from_retry(SecretSlot::CorrectorApiKey, "sk-late"));
+        assert!(!cfg.set_secret_from_retry(SecretSlot::corrector("default"), "sk-late"));
 
         // Settling never disturbs a slot that is already known.
         let mut known = AppConfig::default();
@@ -1739,6 +2252,163 @@ mod tests {
         assert_eq!(reloaded.asr.api_key, "sk-asr");
         assert_eq!(reloaded.corrector.api_key, "sk-llm");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn old_corrector_toml_becomes_one_profile() {
+        let path = temp_config_path("legacy-llm");
+        fs::write(
+            &path,
+            r#"
+[corrector]
+enabled = true
+use_captured_context = false
+provider = "minimax"
+base_url = "https://api.minimaxi.com/v1"
+model = "MiniMax-M3"
+api_key = "sk-old"
+timeout_secs = 60
+"#,
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.corrector.profiles.len(), 1);
+        assert_eq!(loaded.corrector.active_profile_id, "default");
+        assert_eq!(loaded.corrector.profiles[0].model, "MiniMax-M3");
+        assert_eq!(loaded.corrector.profiles[0].provider, "minimax");
+        assert_eq!(loaded.corrector.provider, "minimax");
+        assert_eq!(loaded.corrector.api_key, "sk-old");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn llm_profiles_switch_keys_without_a_store() {
+        let mut cfg = AppConfig::default();
+        cfg.corrector.provider = "minimax".into();
+        cfg.corrector.base_url = "https://api.minimaxi.com/v1".into();
+        cfg.corrector.model = "MiniMax-M3".into();
+        cfg.corrector.api_key = "sk-mini".into();
+        cfg.corrector.api_key_profile = "default".into();
+        cfg.sync_active_profile_from_fields(Some("MiniMax".into()));
+        cfg.add_llm_profile(
+            lumen_llm_settings::LlmProfile {
+                id: "other".into(),
+                name: "OpenAI".into(),
+                provider: "openai".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+            },
+            "sk-openai".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.corrector.model, "gpt-4o-mini");
+        assert_eq!(cfg.corrector.api_key, "sk-openai");
+        cfg.switch_llm_profile("default", None).unwrap();
+        assert_eq!(cfg.corrector.provider, "minimax");
+        assert_eq!(cfg.corrector.model, "MiniMax-M3");
+        assert_eq!(cfg.corrector.api_key, "sk-mini");
+        cfg.switch_llm_profile("other", None).unwrap();
+        assert_eq!(cfg.corrector.api_key, "sk-openai");
+        cfg.delete_llm_profile("default", None).unwrap();
+        assert_eq!(cfg.corrector.profiles.len(), 1);
+        assert!(cfg.delete_llm_profile("other", None).is_err());
+    }
+
+    #[test]
+    fn llm_profile_keys_stay_in_separate_store_slots() {
+        use crate::secret_store::tests::FakeStore;
+        let store = FakeStore::default();
+        let mut cfg = AppConfig::default();
+        cfg.corrector.api_key = "sk-default".into();
+        cfg.corrector.api_key_profile = cfg.corrector.active_profile_id.clone();
+        cfg.add_llm_profile(
+            lumen_llm_settings::LlmProfile {
+                id: "other".into(),
+                name: "OpenAI".into(),
+                provider: "openai".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+            },
+            "sk-other".into(),
+            Some(&store),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .get(SecretSlot::corrector("default"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-default")
+        );
+        assert_eq!(cfg.corrector.api_key, "sk-other");
+        cfg.switch_llm_profile("default", Some(&store)).unwrap();
+        assert_eq!(cfg.corrector.api_key, "sk-default");
+        assert_eq!(cfg.corrector.active_profile_id, "default");
+        assert_eq!(
+            store
+                .get(SecretSlot::corrector("other"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-other")
+        );
+        assert_eq!(
+            store
+                .get(SecretSlot::corrector("default"))
+                .unwrap()
+                .as_deref(),
+            Some("sk-default")
+        );
+    }
+
+    #[test]
+    fn legacy_corrector_key_migrates_into_the_default_profile_slot() {
+        use crate::secret_store::tests::FakeStore;
+        let store = FakeStore::default();
+        store
+            .items
+            .lock()
+            .insert("corrector-api-key".into(), "sk-legacy".into());
+        let path = temp_config_path("corrector-slot");
+        let mut cfg = AppConfig::default();
+        cfg.corrector.api_key.clear();
+        cfg.corrector.api_key_profile.clear();
+        cfg.save_to(&path).unwrap();
+
+        let loaded = AppConfig::load_with(&path, Some(&store));
+        assert_eq!(loaded.corrector.api_key, "sk-legacy");
+        assert_eq!(
+            store
+                .items
+                .lock()
+                .get("corrector-api-key-default")
+                .map(String::as_str),
+            Some("sk-legacy")
+        );
+        assert_eq!(loaded.corrector.key_slot_version, 1);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_profile_switch_does_not_send_the_old_key() {
+        use crate::secret_store::tests::FakeStore;
+        let store = FakeStore::default();
+        *store.fail.lock() = true;
+        let mut cfg = AppConfig::default();
+        cfg.corrector.api_key = "sk-old".into();
+        cfg.corrector.api_key_profile = "default".into();
+        cfg.corrector.profiles.push(lumen_llm_settings::LlmProfile {
+            id: "other".into(),
+            name: "OpenAI".into(),
+            provider: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+        });
+        cfg.switch_llm_profile("other", Some(&store)).unwrap();
+        assert_eq!(cfg.corrector.active_profile_id, "other");
+        assert_eq!(cfg.corrector.provider, "openai");
+        assert_eq!(cfg.corrector.api_key, "sk-old");
+        assert!(cfg.corrector.effective_api_key().is_empty());
     }
 
     #[test]

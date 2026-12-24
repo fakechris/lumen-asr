@@ -8,6 +8,16 @@ use tauri::{AppHandle, State};
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct LlmProfileStatus {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct CorrectorStatus {
     pub enabled: bool,
     pub use_captured_context: bool,
@@ -28,6 +38,9 @@ pub struct CorrectorStatus {
     pub polish: Vec<String>,
     pub custom_enabled: bool,
     pub custom_instruction: String,
+    pub profiles: Vec<LlmProfileStatus>,
+    pub active_profile_id: String,
+    pub profile_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +62,11 @@ pub struct CorrectorConfigInput {
     pub polish: Option<Vec<String>>,
     pub custom_enabled: Option<bool>,
     pub custom_instruction: Option<String>,
+    /// update (default) | switch | create | delete
+    pub profile_action: Option<String>,
+    /// Switch/delete target. Create ignores it; the new id is generated.
+    pub profile_id: Option<String>,
+    pub profile_name: Option<String>,
 }
 
 fn validate_cleanup_profile(cfg: &AppConfig, expected_profile: Option<&str>) -> Result<(), String> {
@@ -233,79 +251,182 @@ pub fn save_corrector_config(
         .lock()
         .map_err(|_| "config lock poisoned".to_string())?;
 
-    if input.cleanup.is_some() {
+    guard.ensure_llm_profiles();
+    let action = input
+        .profile_action
+        .as_deref()
+        .unwrap_or("update")
+        .trim()
+        .to_ascii_lowercase();
+    if action == "update" && input.cleanup.is_some() {
         validate_cleanup_profile(&guard, input.cleanup_profile.as_deref())?;
     }
+    apply_corrector_globals(&mut guard, &input);
+    match action.as_str() {
+        "update" => apply_profile_update(&mut guard, &input),
+        "switch" => apply_profile_switch(&mut guard, &input)?,
+        "create" => apply_profile_create(&mut guard, &input)?,
+        "delete" => apply_profile_delete(&mut guard, &input)?,
+        other => return Err(format!("unknown profile action: {other}")),
+    }
+    if action == "update" {
+        apply_output_settings(&mut guard, &input)?;
+    }
 
+    guard.save()?;
+    Ok(status_from(&guard))
+}
+
+fn apply_corrector_globals(guard: &mut AppConfig, input: &CorrectorConfigInput) {
     if let Some(v) = input.enabled {
         guard.corrector.enabled = v;
     }
     if let Some(v) = input.use_captured_context {
         guard.corrector.use_captured_context = v;
     }
-    if let Some(v) = input.provider {
-        if let Some(p) = crate::provider_presets::llm_preset_by_id(&v) {
-            // Switching provider fills endpoint + default model (user can still edit).
-            if !p.base_url.is_empty() {
-                guard.corrector.base_url = p.base_url;
+    if let Some(v) = input.timeout_secs {
+        guard.corrector.timeout_secs = v.max(5);
+    }
+}
+
+fn endpoint_from(
+    current: &crate::config::CorrectorConfig,
+    input: &CorrectorConfigInput,
+) -> (String, String, String) {
+    let mut provider = current.provider.clone();
+    let mut base_url = current.base_url.clone();
+    let mut model = current.model.clone();
+    if let Some(v) = input.provider.clone() {
+        if let Some(preset) = crate::provider_presets::llm_preset_by_id(&v) {
+            if !preset.base_url.is_empty() {
+                base_url = preset.base_url;
             }
-            if !p.default_model.is_empty() {
-                guard.corrector.model = p.default_model;
+            if !preset.default_model.is_empty() {
+                model = preset.default_model;
             }
-            // Keep preset id; build_corrector maps ollama/none specially, rest → OpenAI-compat.
-            guard.corrector.provider = if p.kind == "none" {
+            provider = if preset.kind == "none" {
                 "none".into()
-            } else if p.kind == "ollama" {
+            } else if preset.kind == "ollama" {
                 "ollama".into()
             } else {
                 v
             };
         } else {
-            guard.corrector.provider = v;
+            provider = v;
         }
     }
-    if let Some(v) = input.base_url {
-        guard.corrector.base_url = v;
+    if let Some(v) = input.base_url.clone() {
+        base_url = v;
     }
-    if let Some(v) = input.model {
-        guard.corrector.model = v;
+    if let Some(v) = input.model.clone() {
+        model = v;
     }
-    if let Some(v) = input.api_key {
-        // Empty string means leave unchanged; use single space to clear intentionally? Prefer: only update if Some and not sentinel.
-        // Convention: omit field to keep; pass "" to clear.
+    (provider, base_url, model)
+}
+
+fn apply_profile_update(guard: &mut AppConfig, input: &CorrectorConfigInput) {
+    let (provider, base_url, model) = endpoint_from(&guard.corrector, input);
+    guard.corrector.provider = provider;
+    guard.corrector.base_url = base_url;
+    guard.corrector.model = model;
+    guard.sync_active_profile_from_fields(input.profile_name.clone());
+    if let Some(v) = input.api_key.clone() {
+        // Omit the field to keep the saved key; pass "" to clear it.
         guard.corrector.api_key = v;
+        guard.corrector.api_key_profile = guard.corrector.active_profile_id.clone();
     }
-    if let Some(v) = input.timeout_secs {
-        guard.corrector.timeout_secs = v.max(5);
+}
+
+fn apply_profile_switch(guard: &mut AppConfig, input: &CorrectorConfigInput) -> Result<(), String> {
+    let target = input
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "要切换的配置没有 id".to_string())?;
+    if !guard
+        .corrector
+        .profiles
+        .iter()
+        .any(|profile| profile.id == target)
+    {
+        return Err("没有这份模型配置".into());
     }
-    if let Some(v) = input.cleanup {
+    // Park the form on the profile being left, including edits that were not
+    // saved yet, then load the selected one.
+    apply_profile_update(guard, input);
+    guard.switch_llm_profile(target, crate::secret_store::platform_store())
+}
+
+fn apply_profile_create(guard: &mut AppConfig, input: &CorrectorConfigInput) -> Result<(), String> {
+    let (provider, base_url, model) = endpoint_from(&guard.corrector, input);
+    let name = input
+        .profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| lumen_llm_settings::suggested_name(&provider, &model));
+    let same_endpoint =
+        provider == guard.corrector.provider && base_url == guard.corrector.base_url;
+    let api_key = if let Some(key) = input.api_key.clone() {
+        key
+    } else if same_endpoint && guard.corrector.key_owned_by_active() {
+        guard.corrector.api_key.clone()
+    } else {
+        String::new()
+    };
+    let profile = lumen_llm_settings::LlmProfile {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        provider,
+        base_url,
+        model,
+    };
+    guard.add_llm_profile(profile, api_key, crate::secret_store::platform_store())
+}
+
+fn apply_profile_delete(guard: &mut AppConfig, input: &CorrectorConfigInput) -> Result<(), String> {
+    let id = input
+        .profile_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| guard.corrector.active_profile_id.clone());
+    guard.delete_llm_profile(&id, crate::secret_store::platform_store())
+}
+
+fn apply_output_settings(
+    guard: &mut AppConfig,
+    input: &CorrectorConfigInput,
+) -> Result<(), String> {
+    if let Some(v) = input.cleanup.clone() {
         let asr_provider = guard.asr.provider.clone();
         guard
             .output
             .set_cleanup_for_asr_provider(&asr_provider, &v)?;
     }
-    if let Some(v) = input.style {
+    if let Some(v) = input.style.clone() {
         if lumen_prompts::Style::parse(&v).is_some() {
             guard.output.style = v.to_ascii_lowercase();
         } else {
             return Err(format!("unknown style: {v}"));
         }
     }
-    if let Some(v) = input.casing {
+    if let Some(v) = input.casing.clone() {
         if lumen_prompts::Casing::parse(&v).is_some() {
             guard.output.casing = v.to_ascii_lowercase();
         } else {
             return Err(format!("unknown casing: {v}"));
         }
     }
-    if let Some(v) = input.punctuation {
+    if let Some(v) = input.punctuation.clone() {
         if lumen_prompts::PunctPolicy::parse(&v).is_some() {
             guard.output.punctuation = v.to_ascii_lowercase();
         } else {
             return Err(format!("unknown punctuation: {v}"));
         }
     }
-    if let Some(v) = input.polish {
+    if let Some(v) = input.polish.clone() {
         for p in &v {
             if lumen_prompts::PolishRule::parse(p).is_none() {
                 return Err(format!("unknown polish rule: {p}"));
@@ -316,12 +437,10 @@ pub fn save_corrector_config(
     if let Some(v) = input.custom_enabled {
         guard.output.custom_enabled = v;
     }
-    if let Some(v) = input.custom_instruction {
+    if let Some(v) = input.custom_instruction.clone() {
         guard.output.custom_instruction = v;
     }
-
-    guard.save()?;
-    Ok(status_from(&guard))
+    Ok(())
 }
 
 pub(crate) fn status_from(cfg: &AppConfig) -> CorrectorStatus {
@@ -331,7 +450,7 @@ pub(crate) fn status_from(cfg: &AppConfig) -> CorrectorStatus {
         provider: cfg.corrector.provider.clone(),
         base_url: cfg.corrector.base_url.clone(),
         model: cfg.corrector.model.clone(),
-        has_api_key: !cfg.corrector.api_key.is_empty(),
+        has_api_key: cfg.corrector.has_api_key(),
         timeout_secs: cfg.corrector.timeout_secs,
         label: engine_label(cfg),
         cleanup: cfg
@@ -354,6 +473,24 @@ pub(crate) fn status_from(cfg: &AppConfig) -> CorrectorStatus {
             .collect(),
         custom_enabled: cfg.output.custom_enabled,
         custom_instruction: cfg.output.custom_instruction.clone(),
+        profiles: cfg
+            .corrector
+            .profiles
+            .iter()
+            .map(|profile| LlmProfileStatus {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                provider: profile.provider.clone(),
+                base_url: profile.base_url.clone(),
+                model: profile.model.clone(),
+            })
+            .collect(),
+        active_profile_id: cfg.corrector.active_profile_id.clone(),
+        profile_name: cfg
+            .corrector
+            .active_profile()
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default(),
     }
 }
 

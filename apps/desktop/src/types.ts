@@ -41,6 +41,15 @@ export type CorrectorStatus = {
   polish?: string[];
   customEnabled?: boolean;
   customInstruction?: string;
+  profiles?: Array<{
+    id: string;
+    name: string;
+    provider: string;
+    baseUrl: string;
+    model: string;
+  }>;
+  activeProfileId?: string;
+  profileName?: string;
 };
 
 export type CorrectTextOutcome = {
@@ -184,6 +193,7 @@ export type PipelineMetrics = {
   asr_rtf?: number | null;
   asr_worker_reused?: boolean | null;
   corrector_fallback: boolean;
+  corrector_candidate?: string | null;
   insertion_outcome: InsertionOutcome;
   insert_succeeded: boolean;
   stage_issues: PipelineStageIssue[];

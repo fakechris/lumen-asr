@@ -217,7 +217,15 @@ export const api = {
     polish?: string[];
     customEnabled?: boolean;
     customInstruction?: string;
+    profileAction?: "update" | "switch" | "create" | "delete";
+    profileId?: string;
+    profileName?: string;
   }) => invoke<CorrectorStatus>("save_corrector_config", { input }),
+  listProviderModels: (input: {
+    baseUrl: string;
+    provider?: string;
+    apiKey?: string;
+  }) => invoke<string[]>("list_provider_models", { input }),
   listLlmPresets: () =>
     invoke<
       {

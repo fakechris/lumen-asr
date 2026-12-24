@@ -167,6 +167,10 @@ pub struct CorrectResult {
     /// Sanitized category only; never contains provider bodies or credentials.
     #[serde(default)]
     pub fallback_reason: Option<CorrectorFallbackReason>,
+    /// Model text that failed an integrity check. The adopted `text` stays the
+    /// preprocess fallback; this is kept so history can show what the model said.
+    #[serde(default)]
+    pub discarded_text: Option<String>,
 }
 
 #[async_trait]
@@ -184,6 +188,7 @@ pub fn preprocess_only(text: &str, dictionary: &DictionaryContext) -> CorrectRes
         engine: CorrectorEngineId::None,
         model_applied: false,
         fallback_reason: None,
+        discarded_text: None,
     }
 }
 
@@ -271,28 +276,19 @@ pub async fn correct_or_fallback_with_context(
                     engine: corrector.id(),
                     model_applied: false,
                     fallback_reason: Some(CorrectorFallbackReason::EmptyAfterSanitization),
+                    discarded_text: None,
                 }
             } else if context_assisted {
                 match validate_context_integrity(&pre, &r.text) {
                     Ok(()) => r,
-                    Err(reason) => CorrectResult {
-                        text: pre,
-                        engine: corrector.id(),
-                        model_applied: false,
-                        fallback_reason: Some(reason),
-                    },
+                    Err(reason) => rejected_model_text(pre, corrector.id(), reason, r.text),
                 }
             } else {
                 // Non-context path: general output protection.
                 match validate_general_integrity(&pre, &r.text, lumen_prompts::CleanupLevel::Medium)
                 {
                     Ok(()) => r,
-                    Err(reason) => CorrectResult {
-                        text: pre,
-                        engine: corrector.id(),
-                        model_applied: false,
-                        fallback_reason: Some(reason),
-                    },
+                    Err(reason) => rejected_model_text(pre, corrector.id(), reason, r.text),
                 }
             }
         }
@@ -307,6 +303,7 @@ pub async fn correct_or_fallback_with_context(
                 engine: corrector.id(),
                 model_applied: false,
                 fallback_reason: Some(fallback_reason),
+                discarded_text: None,
             }
         }
     }
@@ -429,6 +426,21 @@ fn validate_context_integrity(input: &str, output: &str) -> Result<(), Corrector
     }
     Ok(())
 }
+fn rejected_model_text(
+    fallback: String,
+    engine: CorrectorEngineId,
+    reason: CorrectorFallbackReason,
+    model_text: String,
+) -> CorrectResult {
+    CorrectResult {
+        text: fallback,
+        engine,
+        model_applied: false,
+        fallback_reason: Some(reason),
+        discarded_text: Some(model_text),
+    }
+}
+
 fn validate_general_integrity(
     input: &str,
     output: &str,
@@ -451,9 +463,10 @@ fn validate_general_integrity(
     let core_input = strip_format(input_trimmed);
     let core_output = strip_format(output_trimmed);
 
-    // Length ratio: output must not be longer than input (allowing format
-    // chars) and not shorter than ~1/3 (corrections may delete most of it).
-    if core_output.chars().count() > core_input.chars().count() * 3 / 2
+    // Length ratio: output may grow to 3× the input (format chars excluded).
+    // Same-language cleanup rarely needs that much; translation across scripts
+    // does. Below ~1/3 is still a shrink rejection.
+    if core_output.chars().count() > core_input.chars().count() * 3
         && core_input.chars().count() > 10
     {
         return Err(CorrectorFallbackReason::OutputExpanded);
@@ -748,6 +761,7 @@ impl Corrector for NullCorrector {
             engine: CorrectorEngineId::None,
             model_applied: false,
             fallback_reason: None,
+            discarded_text: None,
         })
     }
 }
@@ -771,6 +785,25 @@ mod tests {
         assert!(
             validate_general_integrity(input, output, lumen_prompts::CleanupLevel::Medium,)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn general_integrity_accepts_growth_under_three_times() {
+        let input = "今天天气很好我们去公园散步吧";
+        let output = "今天天气很好，我们去公园散步吧。今天天气很好，我们去公园散步吧。";
+        assert!(
+            validate_general_integrity(input, output, lumen_prompts::CleanupLevel::Medium,).is_ok()
+        );
+    }
+
+    #[test]
+    fn general_integrity_rejects_growth_over_three_times() {
+        let input = "今天天气很好我们去公园散步吧";
+        let output = "今天天气很好我们去公园散步吧".repeat(4);
+        assert_eq!(
+            validate_general_integrity(input, &output, lumen_prompts::CleanupLevel::Medium,),
+            Err(CorrectorFallbackReason::OutputExpanded)
         );
     }
 
@@ -922,6 +955,7 @@ mod tests {
                 engine: self.id(),
                 model_applied: true,
                 fallback_reason: None,
+                discarded_text: None,
             })
         }
     }
@@ -940,6 +974,7 @@ mod tests {
                 engine: self.id(),
                 model_applied: true,
                 fallback_reason: None,
+                discarded_text: None,
             })
         }
     }
@@ -958,6 +993,7 @@ mod tests {
                 engine: self.id(),
                 model_applied: true,
                 fallback_reason: None,
+                discarded_text: None,
             })
         }
     }
@@ -979,6 +1015,7 @@ mod tests {
                 engine: self.id(),
                 model_applied: true,
                 fallback_reason: None,
+                discarded_text: None,
             })
         }
     }
@@ -1018,6 +1055,45 @@ mod tests {
             result.fallback_reason,
             Some(CorrectorFallbackReason::ContextProtectedTokenMismatch)
         );
+        assert_eq!(
+            result.discarded_text.as_deref(),
+            Some("使用端口 523416 和 GPT-5.1")
+        );
+    }
+
+    struct ExpandingCorrector;
+
+    #[async_trait]
+    impl Corrector for ExpandingCorrector {
+        fn id(&self) -> CorrectorEngineId {
+            CorrectorEngineId::OpenAiCompatible
+        }
+
+        async fn correct(&self, _req: CorrectRequest) -> Result<CorrectResult, CorrectorError> {
+            Ok(CorrectResult {
+                text: "今天天气很好我们去公园散步吧".repeat(4),
+                engine: self.id(),
+                model_applied: true,
+                fallback_reason: None,
+                discarded_text: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn expanded_output_is_kept_for_history_and_not_adopted() {
+        let input = "今天天气很好我们去公园散步吧";
+        let expanded = input.repeat(4);
+        let result =
+            correct_or_fallback(&ExpandingCorrector, input, DictionaryContext::default()).await;
+
+        assert!(!result.model_applied);
+        assert_eq!(result.text, input);
+        assert_eq!(
+            result.fallback_reason,
+            Some(CorrectorFallbackReason::OutputExpanded)
+        );
+        assert_eq!(result.discarded_text.as_deref(), Some(expanded.as_str()));
     }
 
     #[tokio::test]

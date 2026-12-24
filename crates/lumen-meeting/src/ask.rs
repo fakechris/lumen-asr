@@ -1282,6 +1282,7 @@ mod tests {
                     engine: CorrectorEngineId::OpenAiCompatible,
                     model_applied: true,
                     fallback_reason: None,
+                    discarded_text: None,
                 }),
                 _ => Err(CorrectorError::Timeout),
             }

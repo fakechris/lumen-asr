@@ -185,31 +185,41 @@ fn purge_legacy_short_silent_sessions(store: &Store, data_dir: &Path) -> Result<
 /// slot (a never-configured machine parks nothing); a read the user denies or
 /// that errors stops for the session — dictation and meetings still re-read
 /// once per request, so a later answer still recovers on first use.
+enum SecretRecovery {
+    AsrLegacy,
+    CorrectorLegacy,
+    Slot(crate::secret_store::SecretSlot),
+}
+
 fn schedule_secret_retry(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         // Let the launch path settle first; the parking read then attaches to
         // the still-pending prompt rather than racing the startup reads.
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        let (unknown, legacy_pending) = {
+        let (unknown, legacy_pending, corrector_legacy_pending) = {
             let state = app.state::<AppState>();
             let Ok(config) = state.config.lock() else {
                 return;
             };
             let unknown: Vec<crate::secret_store::SecretSlot> =
-                crate::secret_store::SecretSlot::active(&config.asr.provider)
-                    .into_iter()
-                    .filter(|slot| {
-                        config.secrets.get(slot) == crate::secret_store::SlotSync::Unknown
-                    })
-                    .collect();
+                crate::secret_store::SecretSlot::active(
+                    &config.asr.provider,
+                    &config.corrector.active_profile_id,
+                )
+                .into_iter()
+                .filter(|slot| config.secrets.get(slot) == crate::secret_store::SlotSync::Unknown)
+                .collect();
             // A pre-scoping migration whose legacy read timed out at launch:
             // its prompt may still be up, waiting for the user to see it.
             let legacy_pending = config.asr.key_slot_version == 0
                 && config.asr.api_key.trim().is_empty()
                 && config.asr.api_key_provider.trim().is_empty();
-            (unknown, legacy_pending)
+            let corrector_legacy_pending = config.corrector.key_slot_version == 0
+                && config.corrector.api_key.trim().is_empty()
+                && config.corrector.api_key_profile.trim().is_empty();
+            (unknown, legacy_pending, corrector_legacy_pending)
         };
-        if unknown.is_empty() && !legacy_pending {
+        if unknown.is_empty() && !legacy_pending && !corrector_legacy_pending {
             return;
         }
         // One blocking task per unknown slot: each patient read parks on its
@@ -225,15 +235,27 @@ fn schedule_secret_retry(app: tauri::AppHandle) {
             if let Some(store) = store {
                 tasks.spawn_blocking(move || {
                     (
-                        None,
+                        SecretRecovery::AsrLegacy,
                         store.get_patient(crate::secret_store::SecretSlot::AsrApiKeyLegacy),
+                    )
+                });
+            }
+        }
+        if corrector_legacy_pending {
+            if let Some(store) = store {
+                tasks.spawn_blocking(move || {
+                    (
+                        SecretRecovery::CorrectorLegacy,
+                        store.get_patient(crate::secret_store::SecretSlot::CorrectorApiKeyLegacy),
                     )
                 });
             }
         }
         for slot in unknown {
             let Some(store) = store else { continue };
-            tasks.spawn_blocking(move || (Some(slot.clone()), store.get_patient(slot)));
+            tasks.spawn_blocking(move || {
+                (SecretRecovery::Slot(slot.clone()), store.get_patient(slot))
+            });
         }
         while let Some(joined) = tasks.join_next().await {
             let Ok((task, outcome)) = joined else {
@@ -247,7 +269,7 @@ fn schedule_secret_retry(app: tauri::AppHandle) {
                 // The pending-migration read: adopt the legacy key in place
                 // the moment its prompt is answered — no restart, nothing
                 // re-entered, no timed read discarding the answer.
-                None => {
+                SecretRecovery::AsrLegacy => {
                     let Some(store) = store else {
                         unreachable!("legacy task only spawns with a store")
                     };
@@ -261,7 +283,21 @@ fn schedule_secret_retry(app: tauri::AppHandle) {
                         }
                     }
                 }
-                Some(slot) => match outcome {
+                SecretRecovery::CorrectorLegacy => {
+                    let Some(store) = store else {
+                        unreachable!("legacy task only spawns with a store")
+                    };
+                    if let Ok(Some(legacy)) = outcome {
+                        if !legacy.trim().is_empty()
+                            && config.adopt_legacy_corrector_key(store, &legacy).is_some()
+                        {
+                            tracing::info!(
+                                "legacy corrector-api-key adopted after the access prompt was answered"
+                            );
+                        }
+                    }
+                }
+                SecretRecovery::Slot(slot) => match outcome {
                     Ok(Some(key)) if !key.is_empty() => {
                         if config.set_secret_from_retry(slot.clone(), &key) {
                             tracing::info!(
@@ -887,6 +923,7 @@ pub fn run() {
             asr_models::cancel_asr_model_download,
             corrector_probe::probe_corrector,
             corrector_probe::ollama_list_models,
+            corrector_probe::list_provider_models,
             corrector_probe::ollama_pull_model,
             corrector_probe::cancel_ollama_pull,
             corrector_probe::apply_corrector_suggestion,

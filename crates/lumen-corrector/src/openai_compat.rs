@@ -308,6 +308,7 @@ impl Corrector for OpenAiCompatCorrector {
             engine: self.id(),
             model_applied: true,
             fallback_reason: None,
+            discarded_text: None,
         })
     }
 }
