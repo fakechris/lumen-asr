@@ -27,6 +27,11 @@ import {
 } from "./fallbackPresentation";
 import lumenMark from "./assets/product-icons/lumen-asr.svg";
 import { initSoundFeedback, setSoundsEnabled } from "./sound";
+import {
+  profileOptionLabel,
+  renamedProfileName,
+  visibleProfiles,
+} from "./profileLabel";
 import type {
   AsrStatus,
   AudioDevice,
@@ -2919,10 +2924,52 @@ function SettingsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const presetModels = llmPresets.find((item) => item.id === provider)?.models ?? [];
+  const currentPreset = llmPresets.find((item) => item.id === provider);
+  const presetModels = currentPreset?.models ?? [];
   const modelChoices = liveModels
     ? mergeModelChoices(liveModels, presetModels)
     : presetModels;
+  const profileRows = visibleProfiles(cfg?.profiles, {
+    id: profileId || "default",
+    name: profileName,
+    provider,
+    baseUrl,
+    model,
+  });
+
+  function changeProvider(id: string) {
+    const next = llmPresets.find((item) => item.id === id);
+    const nextModel = next?.defaultModel || model;
+    setProfileName(
+      renamedProfileName({
+        name: profileName,
+        providerId: provider,
+        providerLabel: currentPreset?.label || provider,
+        model,
+        nextProviderLabel: next?.label || id,
+        nextModel,
+      }),
+    );
+    setProvider(id);
+    setLiveModels(null);
+    if (next?.baseUrl) setBaseUrl(next.baseUrl);
+    if (next?.defaultModel) setModel(next.defaultModel);
+  }
+
+  function chooseListedModel(nextModel: string) {
+    if (!nextModel) return;
+    setProfileName(
+      renamedProfileName({
+        name: profileName,
+        providerId: provider,
+        providerLabel: currentPreset?.label || provider,
+        model,
+        nextProviderLabel: currentPreset?.label || provider,
+        nextModel,
+      }),
+    );
+    setModel(nextModel);
+  }
   const settingsTabs: { id: typeof settingsTab; label: string; hint: string }[] = [
     { id: "speech", label: "语音识别", hint: "听写/会议引擎 · 凭据 · 实时" },
     { id: "meeting", label: "会议", hint: "检测 · 格式 · 纪要 · 看护" },
@@ -4493,16 +4540,14 @@ function SettingsPanel({
           <label className="form-label">配置</label>
           <select
             className="input"
+            aria-label="配置"
             value={profileId}
             disabled={busy || !cfg}
             onChange={(e) => void switchProfile(e.target.value)}
           >
-            {(cfg?.profiles?.length
-              ? cfg.profiles
-              : [{ id: profileId || "default", name: profileName || "默认配置", provider, baseUrl, model }]
-            ).map((item) => (
+            {profileRows.map((item) => (
               <option key={item.id} value={item.id}>
-                {item.model ? `${item.name || item.provider} · ${item.model}` : item.name || item.provider}
+                {profileOptionLabel(item)}
               </option>
             ))}
           </select>
@@ -4511,6 +4556,7 @@ function SettingsPanel({
           <label className="form-label">名称</label>
           <input
             className="input"
+            aria-label="名称"
             value={profileName}
             disabled={busy}
             onChange={(e) => setProfileName(e.target.value)}
@@ -4518,7 +4564,7 @@ function SettingsPanel({
           />
         </div>
         <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
-          每份配置各自记住服务商、地址、模型和密钥，可以来回切换。
+          换服务商，或在「已有模型」里点选，会马上改当前这份配置的名称。手写的名称会保留。要另留一份，用「另存为新配置」。点保存后才会写入。
         </p>
         <div className="form-row" style={{ marginBottom: 10, marginTop: 12 }}>
           <label className="form-label">
@@ -4526,18 +4572,10 @@ function SettingsPanel({
           </label>
           <select
             className="input"
+            aria-label="Provider"
             value={provider}
             disabled={busy}
-            onChange={(e) => {
-              const id = e.target.value;
-              setProvider(id);
-              setLiveModels(null);
-              const p = llmPresets.find((x) => x.id === id);
-              if (p) {
-                if (p.baseUrl) setBaseUrl(p.baseUrl);
-                if (p.defaultModel) setModel(p.defaultModel);
-              }
-            }}
+            onChange={(e) => changeProvider(e.target.value)}
           >
             {(llmPresets.length
               ? llmPresets
@@ -4564,6 +4602,7 @@ function SettingsPanel({
           </label>
           <input
             className="input"
+            aria-label="Base URL"
             value={baseUrl}
             disabled={busy}
             onChange={(e) => setBaseUrl(e.target.value)}
@@ -4576,11 +4615,11 @@ function SettingsPanel({
           </label>
           <input
             className="input"
+            aria-label="Model"
             value={model}
             disabled={busy}
             onChange={(e) => setModel(e.target.value)}
             placeholder="qwen3.5:9b"
-            list="llm-model-list"
           />
           <button
             type="button"
@@ -4590,16 +4629,34 @@ function SettingsPanel({
           >
             刷新
           </button>
-          <datalist id="llm-model-list">
-            {modelChoices.map((m) => (
-              <option key={m} value={m} />
-            ))}
-          </datalist>
         </div>
+        {modelChoices.length > 0 && (
+          <div className="form-row">
+            <label className="form-label">已有模型</label>
+            <select
+              className="input"
+              aria-label="已有模型"
+              value={modelChoices.includes(model) ? model : ""}
+              disabled={busy}
+              onChange={(e) => chooseListedModel(e.target.value)}
+            >
+              {!modelChoices.includes(model) && (
+                <option value="">
+                  {model.trim() ? `当前手写：${model}` : "从列表选择"}
+                </option>
+              )}
+              {modelChoices.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
           {liveModels
-            ? `已从当前地址拉到 ${liveModels.length} 个模型。手写的模型名会保留，即使不在列表里。`
-            : "下拉是内置建议。点刷新，按这个服务商现在实际提供的模型更新。"}
+            ? `已从当前地址拉到 ${liveModels.length} 个模型。在「已有模型」里点选；上面的输入框仍可手写。`
+            : "「已有模型」是内置建议。点刷新后换成这个服务商现在实际提供的模型。"}
         </p>
         <div className="form-row">
           <label className="form-label">
