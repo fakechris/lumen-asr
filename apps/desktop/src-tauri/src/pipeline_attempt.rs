@@ -9,7 +9,7 @@ use crate::session_debug::{self, SessionDebugMeta};
 use crate::AppState;
 use lumen_asr::{model_identity_from_path, AsrResult, EngineKind};
 use lumen_core::SessionRecord;
-use lumen_corrector::CorrectorFallbackReason;
+use lumen_corrector::{CorrectOutcome, CorrectorFallbackReason};
 use lumen_platform_macos::FrontmostTarget;
 use lumen_prompts::IntentSpec;
 use lumen_store::{
@@ -350,7 +350,7 @@ pub(crate) async fn run_corrector_stage(
         dictionary.total_replacement_count;
 
     let corrector_started = Instant::now();
-    let result = run_correct_with_intent_and_context(
+    let CorrectOutcome { result, warnings } = run_correct_with_intent_and_context(
         config,
         enhanced_text,
         effective_entries,
@@ -431,6 +431,23 @@ pub(crate) async fn run_corrector_stage(
                 stage: PipelineStage::Corrector,
                 kind: PipelineIssueKind::Fallback,
                 message: reason.into(),
+            });
+    }
+    // An answer that was adopted with something odd about it is inserted as
+    // it came; the oddity is kept with the attempt.
+    for warning in &warnings {
+        tracing::warn!(
+            attempt_id = %attempt.id,
+            warning = warning.as_str(),
+            "corrector output adopted with a warning"
+        );
+        attempt
+            .pipeline_metrics
+            .stage_issues
+            .push(PipelineStageIssue {
+                stage: PipelineStage::Corrector,
+                kind: PipelineIssueKind::OutputWarning,
+                message: warning.message(),
             });
     }
     tracing::info!(

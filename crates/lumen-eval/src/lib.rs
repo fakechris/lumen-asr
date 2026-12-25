@@ -20,11 +20,15 @@
 //! - [`checks`]: cleanup checks (filler residue, lost phrases, invented
 //!   tokens, language drift), dictionary term hits, and the speaker-count
 //!   guard for diarization collapse.
+//! - [`corrector`]: text-only cases (`data/corrector-cases.json`) for the
+//!   model cleanup that runs after a recognizer, with expectations the
+//!   scoring normalizer would discard (verbatim spacing, digit values).
 //! - [`report`]: per-clip results, per-set aggregates, JSON report and the
 //!   baseline comparison that turns a report into a gate verdict.
 
 pub mod checks;
 pub mod corpus;
+pub mod corrector;
 pub mod metrics;
 pub mod normalize;
 pub mod report;
@@ -34,6 +38,10 @@ pub use checks::{
     cleanup_checks, count_speaker_labels, speaker_count_guard, CheckFailure, SpeakerGuard,
 };
 pub use corpus::{Corpus, EvalClip, EvalSet, BASELINES_JSON, BASE_CORPUS_JSON};
+pub use corrector::{
+    corrector_checks, glued_cjk_latin_count, CorrectorCase, CorrectorCaseOutcome, CorrectorCases,
+    CorrectorCasesError, CorrectorReport, CORRECTOR_CASES_JSON,
+};
 pub use metrics::{edit_distance, error_rate, ErrorRate};
 pub use normalize::normalize_for_scoring;
 pub use report::{BaselineEntry, Baselines, ClipResult, EngineBaseline, EvalReport, SetSummary};

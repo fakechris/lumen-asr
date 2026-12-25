@@ -192,6 +192,9 @@ pub enum PipelineIssueKind {
     AbsoluteSilence,
     ClipboardFailure,
     InjectionFailure,
+    /// The corrector's answer was adopted although something was odd about
+    /// it, such as a translation far longer or shorter than its input.
+    OutputWarning,
     #[serde(other)]
     Unknown,
 }

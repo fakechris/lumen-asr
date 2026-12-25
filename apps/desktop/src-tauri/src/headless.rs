@@ -1042,23 +1042,37 @@ fn translate_segments(
                 i + 1,
                 segments.len()
             );
-            let result = tauri::async_runtime::block_on(lumen_corrector::correct_or_fallback_with(
+            // Checked as a translation: its length and its characters are
+            // those of another language. A length far from the source's only
+            // warns here, since a translation may honestly be much longer or
+            // shorter.
+            let outcome = tauri::async_runtime::block_on(lumen_corrector::correct_with_policy(
                 corrector.as_ref(),
                 src,
                 lumen_corrector::DictionaryContext::default(),
+                None,
                 system,
                 temperature,
+                lumen_corrector::IntegrityPolicy::translation(CleanupLevel::Light),
             ));
-            if result.model_applied {
+            let result = outcome.result;
+            if result.model_applied && outcome.warnings.is_empty() {
                 map.insert(lang.clone(), result.text.trim().to_string());
             } else {
                 // Do not write source text into translations.{lang}: Cut and
                 // other consumers of lumen-transcript.v1 cannot tell fallback
-                // pollution from a real translation.
+                // pollution from a real translation. Nor a translation whose
+                // length marks it as a fragment: those consumers cannot see
+                // the warning either, so it is left out like a fallback.
                 eprintln!(
-                    "meeting process: translate segment {} → {lang} skipped (fallback {:?})",
+                    "meeting process: translate segment {} → {lang} skipped (fallback {:?}, warnings {:?})",
                     i + 1,
-                    result.fallback_reason
+                    result.fallback_reason,
+                    outcome
+                        .warnings
+                        .iter()
+                        .map(|warning| warning.as_str())
+                        .collect::<Vec<_>>()
                 );
             }
         }

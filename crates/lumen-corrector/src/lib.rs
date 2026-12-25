@@ -7,7 +7,7 @@ mod openai_compat;
 mod preprocess;
 
 pub use openai_compat::{output_token_budget, OpenAiCompatConfig, OpenAiCompatCorrector};
-pub use preprocess::preprocess;
+pub use preprocess::{preprocess, tidy_cjk_latin_spacing};
 
 use async_trait::async_trait;
 use lumen_core::CorrectorEngineId;
@@ -104,6 +104,28 @@ impl CorrectorFallbackReason {
             Self::Other => "other",
         }
     }
+
+    /// True when the model answered and its text was then refused as
+    /// untrustworthy; false when no model text arrived at all.
+    pub fn refused_output(self) -> bool {
+        matches!(
+            self,
+            Self::OutputExpanded
+                | Self::OutputTruncated
+                | Self::OutputForeignContent
+                | Self::QuotedPayloadInjected
+                | Self::ContextProtectedTokenMismatch
+                | Self::ContextSafetyMarkerMismatch
+                | Self::ContextUnicodeSeparator
+                | Self::ContextEmptyMismatch
+                | Self::ContextContentTooLong
+                | Self::ContextExcessiveGrowth
+                | Self::ContextExcessiveShrink
+                | Self::ContextLowOverlap
+                | Self::ContextExcessiveEditDistance
+                | Self::ContextIntegrityRejected
+        )
+    }
 }
 
 impl CorrectorError {
@@ -173,6 +195,91 @@ pub struct CorrectResult {
     pub discarded_text: Option<String>,
 }
 
+/// How a model's output is checked against its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegrityPolicy {
+    /// The cleanup level the prompt asked for.
+    pub cleanup: lumen_prompts::CleanupLevel,
+    /// The request asks for a translation. Its output is in another
+    /// language, so character counts say nothing about it and its
+    /// characters are legitimately all new.
+    pub translate: bool,
+}
+
+impl IntegrityPolicy {
+    /// A cleanup at `level`.
+    pub fn cleanup(cleanup: lumen_prompts::CleanupLevel) -> Self {
+        Self {
+            cleanup,
+            translate: false,
+        }
+    }
+
+    /// A translation, after the cleanup at `level`.
+    pub fn translation(cleanup: lumen_prompts::CleanupLevel) -> Self {
+        Self {
+            cleanup,
+            translate: true,
+        }
+    }
+}
+
+/// A cleanup level on its own means a cleanup, not a translation.
+impl From<lumen_prompts::CleanupLevel> for IntegrityPolicy {
+    fn from(cleanup: lumen_prompts::CleanupLevel) -> Self {
+        Self::cleanup(cleanup)
+    }
+}
+
+/// Something odd about an output that was adopted anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrectorWarning {
+    /// The output is many times longer, or shorter, than the input in
+    /// characters. Normal between languages; reported so a runaway answer
+    /// or a fragment can be told apart in the logs.
+    OutputLength {
+        input_chars: usize,
+        output_chars: usize,
+    },
+}
+
+impl CorrectorWarning {
+    /// Stable name for logs and records.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CorrectorWarning::OutputLength { .. } => "output-length",
+        }
+    }
+
+    /// One line for a person reading the history.
+    pub fn message(&self) -> String {
+        match self {
+            CorrectorWarning::OutputLength {
+                input_chars,
+                output_chars,
+            } => format!("output is {output_chars} characters for {input_chars} input characters"),
+        }
+    }
+}
+
+/// A correction's result together with what was odd about it.
+#[derive(Debug, Clone)]
+pub struct CorrectOutcome {
+    pub result: CorrectResult,
+    /// Non-fatal: `result.text` is the model's output as it came.
+    pub warnings: Vec<CorrectorWarning>,
+}
+
+impl From<CorrectResult> for CorrectOutcome {
+    fn from(result: CorrectResult) -> Self {
+        Self {
+            result,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait Corrector: Send + Sync {
     fn id(&self) -> CorrectorEngineId;
@@ -230,7 +337,8 @@ pub async fn correct_or_fallback_with(
 }
 
 /// Preprocess then run the model with an optional bounded application-context
-/// projection. On failure, return the same context-free preprocess fallback.
+/// projection, checked as a medium cleanup. On failure, return the same
+/// context-free preprocess fallback.
 pub async fn correct_or_fallback_with_context(
     corrector: &dyn Corrector,
     text: &str,
@@ -239,8 +347,34 @@ pub async fn correct_or_fallback_with_context(
     system_prompt: String,
     temperature: f32,
 ) -> CorrectResult {
+    correct_with_policy(
+        corrector,
+        text,
+        dictionary,
+        context_json,
+        system_prompt,
+        temperature,
+        IntegrityPolicy::cleanup(lumen_prompts::CleanupLevel::Medium),
+    )
+    .await
+    .result
+}
+
+/// Preprocess, then run the model and check its output under `policy`. On
+/// failure, return the same context-free preprocess fallback.
+pub async fn correct_with_policy(
+    corrector: &dyn Corrector,
+    text: &str,
+    dictionary: DictionaryContext,
+    context_json: Option<String>,
+    system_prompt: String,
+    temperature: f32,
+    policy: IntegrityPolicy,
+) -> CorrectOutcome {
     let pre = preprocess(text);
     let pre = apply_replacements(&pre, &dictionary.replacements);
+    // A model was asked for, so the text is spaced whether it answers or not.
+    let pre = tidy_cjk_latin_spacing(&pre);
     let context_assisted = context_json
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty());
@@ -270,6 +404,8 @@ pub async fn correct_or_fallback_with_context(
             // Always strip thinking blocks (Ollama/Qwen/Kimi/etc.) — dictation must
             // never paste chain-of-thought into the user's cursor.
             r.text = crate::openai_compat::strip_thinking_tags(r.text.trim());
+            // The spacing the input came with, should the model have dropped it.
+            r.text = tidy_cjk_latin_spacing(&r.text);
             if r.text.is_empty() {
                 CorrectResult {
                     text: pre,
@@ -278,17 +414,32 @@ pub async fn correct_or_fallback_with_context(
                     fallback_reason: Some(CorrectorFallbackReason::EmptyAfterSanitization),
                     discarded_text: None,
                 }
+                .into()
             } else if context_assisted {
                 match validate_context_integrity(&pre, &r.text) {
-                    Ok(()) => r,
-                    Err(reason) => rejected_model_text(pre, corrector.id(), reason, r.text),
+                    Ok(()) => CorrectOutcome {
+                        result: r,
+                        warnings: Vec::new(),
+                    },
+                    Err(reason) => rejected_model_text(pre, corrector.id(), reason, r.text).into(),
                 }
             } else {
                 // Non-context path: general output protection.
-                match validate_general_integrity(&pre, &r.text, lumen_prompts::CleanupLevel::Medium)
-                {
-                    Ok(()) => r,
-                    Err(reason) => rejected_model_text(pre, corrector.id(), reason, r.text),
+                match validate_general_integrity(&pre, &r.text, policy) {
+                    Ok(warnings) => {
+                        for warning in &warnings {
+                            tracing::warn!(
+                                warning = warning.as_str(),
+                                "{}; adopted all the same",
+                                warning.message()
+                            );
+                        }
+                        CorrectOutcome {
+                            result: r,
+                            warnings,
+                        }
+                    }
+                    Err(reason) => rejected_model_text(pre, corrector.id(), reason, r.text).into(),
                 }
             }
         }
@@ -305,6 +456,7 @@ pub async fn correct_or_fallback_with_context(
                 fallback_reason: Some(fallback_reason),
                 discarded_text: None,
             }
+            .into()
         }
     }
 }
@@ -441,17 +593,37 @@ fn rejected_model_text(
     }
 }
 
+/// How far a cleanup's output may grow past its input in characters before
+/// it is refused. Same-language cleanup rarely needs three times; an answer
+/// to the text, or a note wrapped around it, does.
+const CLEANUP_MAX_GROWTH: usize = 3;
+/// How far a cleanup's output may shrink below its input before it is
+/// refused as a lost ending.
+const CLEANUP_MAX_SHRINK: usize = 3;
+/// The same ratios for a translation, where they are only reported. Chinese
+/// is the densest script in characters: one Chinese sentence becomes several
+/// times more Latin characters, and the reverse. Eight leaves room for every
+/// language pair and still separates a runaway or a fragment.
+const TRANSLATE_LENGTH_RATIO: usize = 8;
+/// Below this many input characters a ratio says nothing: a short greeting
+/// translated is many times longer, and that is fine.
+const LENGTH_CHECK_MIN_INPUT_CHARS: usize = 10;
+
+/// Check a cleanup's output against its input where no application context
+/// took part. An `Err` refuses the output; the `Ok` value lists what was odd
+/// about it but adopted.
 fn validate_general_integrity(
     input: &str,
     output: &str,
-    level: lumen_prompts::CleanupLevel,
-) -> Result<(), CorrectorFallbackReason> {
+    policy: impl Into<IntegrityPolicy>,
+) -> Result<Vec<CorrectorWarning>, CorrectorFallbackReason> {
+    let policy = policy.into();
     let input_trimmed = input.trim();
     let output_trimmed = output.trim();
 
     // An empty output is already handled upstream (EmptyAfterSanitization).
     if output_trimmed.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Strip formatting characters for comparison (lists, line breaks).
@@ -462,25 +634,47 @@ fn validate_general_integrity(
     };
     let core_input = strip_format(input_trimmed);
     let core_output = strip_format(output_trimmed);
+    let input_chars = core_input.chars().count();
+    let output_chars = core_output.chars().count();
+    let long_enough = input_chars > LENGTH_CHECK_MIN_INPUT_CHARS;
 
-    // Length ratio: output may grow to 3× the input (format chars excluded).
-    // Same-language cleanup rarely needs that much; translation across scripts
-    // does. Below ~1/3 is still a shrink rejection.
-    if core_output.chars().count() > core_input.chars().count() * 3
-        && core_input.chars().count() > 10
-    {
+    // A translation is in another language. Its length ratio is only
+    // reported, and its characters are all new by design, so neither check
+    // can refuse it; only quoted content it invented still can.
+    if policy.translate {
+        let mut warnings = Vec::new();
+        if long_enough {
+            // Compared by cross-multiplication: dividing would round a short
+            // input down to nothing and let a one-character fragment pass.
+            let (input, output) = (input_chars as u128, output_chars as u128);
+            let ratio = TRANSLATE_LENGTH_RATIO as u128;
+            if output > input * ratio || output * ratio < input {
+                warnings.push(CorrectorWarning::OutputLength {
+                    input_chars,
+                    output_chars,
+                });
+            }
+        }
+        reject_quoted_payload(input, output_trimmed)?;
+        return Ok(warnings);
+    }
+
+    // Length ratio: output may grow to three times the input (format chars
+    // excluded); below a third is a lost ending, which a strong cleanup is
+    // allowed to produce.
+    if long_enough && output_chars > input_chars * CLEANUP_MAX_GROWTH {
         return Err(CorrectorFallbackReason::OutputExpanded);
     }
-    if core_output.chars().count() < core_input.chars().count() / 3
-        && core_input.chars().count() > 10
-        && level != lumen_prompts::CleanupLevel::Strong
+    if long_enough
+        && output_chars < input_chars / CLEANUP_MAX_SHRINK
+        && policy.cleanup != lumen_prompts::CleanupLevel::Strong
     {
         return Err(CorrectorFallbackReason::OutputTruncated);
     }
 
     // Vocabulary source check: CJK chars in the output should appear in the
     // input. Skipped for strong cleanup and None level.
-    if level != lumen_prompts::CleanupLevel::None {
+    if policy.cleanup != lumen_prompts::CleanupLevel::None {
         let input_chars: std::collections::HashSet<char> = core_input.chars().collect();
         let output_cjk: Vec<char> = core_output
             .chars()
@@ -498,14 +692,17 @@ fn validate_general_integrity(
         }
     }
 
-    // No quoted payload injection.
+    reject_quoted_payload(input, output_trimmed)?;
+    Ok(Vec::new())
+}
+
+/// No quoted payload injection.
+fn reject_quoted_payload(input: &str, output: &str) -> Result<(), CorrectorFallbackReason> {
     let input_quotes = input.matches('"').count() + input.matches('\u{201C}').count();
-    let output_quotes =
-        output_trimmed.matches('"').count() + output_trimmed.matches('\u{201C}').count();
+    let output_quotes = output.matches('"').count() + output.matches('\u{201C}').count();
     if output_quotes > input_quotes + 2 {
         return Err(CorrectorFallbackReason::QuotedPayloadInjected);
     }
-
     Ok(())
 }
 
@@ -685,9 +882,31 @@ fn protected_tokens(text: &str) -> Vec<ProtectedToken> {
             || matches!(value, '.' | '_' | ':' | '/' | '-')
     }
 
+    let chars: Vec<char> = text.chars().collect();
     let mut result = Vec::new();
     let mut current = String::new();
-    for value in text.chars().chain(std::iter::once(' ')) {
+    for index in 0..=chars.len() {
+        let value = chars.get(index).copied().unwrap_or(' ');
+        // A number and the unit letter after it are one token, whether the
+        // two were glued (“五G”, “5G”) or spacing has put a space between
+        // them (“5 g”); the space must not split the token and drop its
+        // protection. Only a lone letter is such a unit: an ordinary word
+        // after a number (“3 um apples”) stays on its own, so a filler
+        // removed there is still allowed.
+        if value == ' '
+            && !current.is_empty()
+            && current
+                .chars()
+                .all(|value| value.is_ascii_digit() || spoken_digit(value).is_some())
+            && chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_alphabetic())
+            && !chars
+                .get(index + 2)
+                .is_some_and(|next| next.is_ascii_alphanumeric())
+        {
+            continue;
+        }
         if token_char(value) {
             current.push(value);
             continue;
@@ -741,9 +960,45 @@ fn apply_replacements(text: &str, replacements: &[(String, String)]) -> String {
         if from.is_empty() {
             continue;
         }
-        out = out.replace(from, to);
+        out = replace_whole_form(&out, from, to);
     }
     out
+}
+
+/// Replace every occurrence of `from` with `to`. Where `from` begins or ends
+/// in a Latin letter, a digit or an underscore, that side must stand on its
+/// own: its neighbour must not be one too. "rust → Rust" then fixes the word
+/// and leaves "trust" alone. A side that begins or ends in Chinese has no
+/// word boundary to keep, so it is not guarded.
+fn replace_whole_form(text: &str, from: &str, to: &str) -> String {
+    let guard_start = from.chars().next().is_some_and(is_word_char);
+    let guard_end = from.chars().next_back().is_some_and(is_word_char);
+    if !guard_start && !guard_end {
+        return text.replace(from, to);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(from) {
+        let (before, matched) = rest.split_at(index);
+        let after = &matched[from.len()..];
+        // The left neighbour is read from the whole text: a match skipped
+        // just before must not make this one look like it starts a word.
+        let starts_free = !guard_start
+            || text[..text.len() - rest.len() + index]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+        let ends_free = !guard_end || after.chars().next().is_none_or(|c| !is_word_char(c));
+        out.push_str(before);
+        out.push_str(if starts_free && ends_free { to } else { from });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 /// No-op corrector (rules/preprocess only path for tests).
@@ -1148,6 +1403,19 @@ mod tests {
         assert!(preserves_protected_tokens("这是一个测试", "这是个测试"));
         assert!(!preserves_protected_tokens("端口 52341", "端口 523416"));
         assert!(!preserves_protected_tokens("没有数字", "新增 7"));
+        // A number and its unit letter stay one token across the space that
+        // may sit between them, whichever script the number was in.
+        assert!(preserves_protected_tokens("内存是五G", "内存是 5 g"));
+        assert!(preserves_protected_tokens("内存是 5G", "内存是 5 g"));
+        assert!(!preserves_protected_tokens("内存是五G", "内存是 6 g"));
+        // A number before an ordinary Chinese word is not joined to anything,
+        // nor before an English word: the filler after the number may go.
+        assert!(preserves_protected_tokens("要 3 个人", "要 3 个人"));
+        assert!(!preserves_protected_tokens("要 3 个人", "要 5 个人"));
+        assert!(preserves_protected_tokens(
+            "I need 3 um apples",
+            "I need 3 apples"
+        ));
     }
 
     #[test]
@@ -1232,5 +1500,286 @@ mod tests {
             CorrectorError::ProviderRejected(503).fallback_reason(),
             CorrectorFallbackReason::ProviderServerError
         );
+    }
+
+    /// Answers with the same text whatever it is asked.
+    struct ScriptedCorrector(&'static str);
+
+    #[async_trait]
+    impl Corrector for ScriptedCorrector {
+        fn id(&self) -> CorrectorEngineId {
+            CorrectorEngineId::OpenAiCompatible
+        }
+
+        async fn correct(&self, _req: CorrectRequest) -> Result<CorrectResult, CorrectorError> {
+            Ok(CorrectResult {
+                text: self.0.to_string(),
+                engine: self.id(),
+                model_applied: true,
+                fallback_reason: None,
+                discarded_text: None,
+            })
+        }
+    }
+
+    async fn run_policy(
+        text: &str,
+        answer: &'static str,
+        policy: IntegrityPolicy,
+    ) -> CorrectOutcome {
+        correct_with_policy(
+            &ScriptedCorrector(answer),
+            text,
+            DictionaryContext::default(),
+            None,
+            "system".into(),
+            0.2,
+            policy,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn translation_is_adopted_however_long_or_how_new_its_words() {
+        let light = lumen_prompts::CleanupLevel::Light;
+        // Chinese into English: four times the characters, none of them
+        // from the input.
+        let outcome = run_policy(
+            "今天天气真好，去公园散步吧。",
+            "The weather is really nice today. Let's go for a walk in the park.",
+            IntegrityPolicy::translation(light),
+        )
+        .await;
+        assert!(outcome.result.model_applied);
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(
+            outcome.result.text,
+            "The weather is really nice today. Let's go for a walk in the park."
+        );
+        // English into Chinese: a third of the characters, all of them new.
+        let outcome = run_policy(
+            "The weather is really nice today, so let's go for a walk in the park after lunch.",
+            "今天天气真好，所以我们午饭后一起去公园里散散步吧。",
+            IntegrityPolicy::translation(light),
+        )
+        .await;
+        assert!(outcome.result.model_applied);
+        assert!(outcome.warnings.is_empty());
+
+        // Checked as a cleanup, the same two answers were refused.
+        let refused = run_policy(
+            "今天天气真好，去公园散步吧。",
+            "The weather is really nice today. Let's go for a walk in the park.",
+            IntegrityPolicy::cleanup(light),
+        )
+        .await;
+        assert_eq!(
+            refused.result.fallback_reason,
+            Some(CorrectorFallbackReason::OutputExpanded)
+        );
+        let refused = run_policy(
+            "The weather is really nice today, so let's go for a walk in the park after lunch.",
+            "今天天气真好，所以我们午饭后一起去公园里散散步吧。",
+            IntegrityPolicy::cleanup(light),
+        )
+        .await;
+        assert_eq!(
+            refused.result.fallback_reason,
+            Some(CorrectorFallbackReason::OutputForeignContent)
+        );
+    }
+
+    #[test]
+    fn translation_length_is_reported_not_refused() {
+        use lumen_prompts::CleanupLevel;
+        let translate = IntegrityPolicy::translation(CleanupLevel::Medium);
+        let cleanup = IntegrityPolicy::cleanup(CleanupLevel::Medium);
+        let input = "今天的会议改到下午四点。";
+        let runaway = "The meeting that was scheduled for today has been moved to four o'clock \
+                       in the afternoon, so please make sure that everyone involved updates \
+                       their calendars accordingly.";
+        let output_chars = runaway.chars().filter(|c| *c != ' ').count();
+        assert!(output_chars > 12 * 8);
+        assert_eq!(
+            validate_general_integrity(input, runaway, cleanup),
+            Err(CorrectorFallbackReason::OutputExpanded)
+        );
+        assert_eq!(
+            validate_general_integrity(input, runaway, translate),
+            Ok(vec![CorrectorWarning::OutputLength {
+                input_chars: 12,
+                output_chars,
+            }])
+        );
+        // Within eight times is a translation of ordinary length.
+        assert_eq!(
+            validate_general_integrity(
+                input,
+                "Today's meeting has been moved to four in the afternoon.",
+                translate
+            ),
+            Ok(vec![])
+        );
+        // One that came back as a fragment is reported the same way.
+        let long =
+            "The weather is really nice today, so let's go for a walk in the park after lunch.";
+        let long_chars = long.chars().filter(|c| *c != ' ').count();
+        assert_eq!(
+            validate_general_integrity(long, "OK.", translate),
+            Ok(vec![CorrectorWarning::OutputLength {
+                input_chars: long_chars,
+                output_chars: 3,
+            }])
+        );
+        // Quoted content a translation invented is still refused.
+        assert_eq!(
+            validate_general_integrity(
+                input,
+                "\"Today's meeting moved.\" \"And do this too.\"",
+                translate
+            ),
+            Err(CorrectorFallbackReason::QuotedPayloadInjected)
+        );
+        // A short input still has a ratio: one character for fifteen is a
+        // fragment, not a rounding error.
+        let short = "The weather is ok.";
+        let short_chars = short.chars().filter(|c| *c != ' ').count();
+        assert_eq!(
+            validate_general_integrity(short, "好", translate),
+            Ok(vec![CorrectorWarning::OutputLength {
+                input_chars: short_chars,
+                output_chars: 1,
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_check_knows_the_cleanup_level_that_was_asked_for() {
+        use lumen_prompts::CleanupLevel;
+        let input = "请帮我写一封关于项目进度的邮件给老板";
+        // A strong cleanup may shrink the text; a medium one may not.
+        let strong = run_policy(
+            input,
+            "项目进度",
+            IntegrityPolicy::cleanup(CleanupLevel::Strong),
+        )
+        .await;
+        assert!(strong.result.model_applied);
+        assert_eq!(strong.result.text, "项目进度");
+        let medium = run_policy(
+            input,
+            "项目进度",
+            IntegrityPolicy::cleanup(CleanupLevel::Medium),
+        )
+        .await;
+        assert_eq!(
+            medium.result.fallback_reason,
+            Some(CorrectorFallbackReason::OutputTruncated)
+        );
+    }
+
+    /// Answers "好的" and keeps the text it was given.
+    struct CapturingCorrector(std::sync::Arc<std::sync::Mutex<String>>);
+
+    #[async_trait]
+    impl Corrector for CapturingCorrector {
+        fn id(&self) -> CorrectorEngineId {
+            CorrectorEngineId::OpenAiCompatible
+        }
+
+        async fn correct(&self, req: CorrectRequest) -> Result<CorrectResult, CorrectorError> {
+            *self.0.lock().unwrap() = req.text;
+            Ok(CorrectResult {
+                text: "好的".into(),
+                engine: self.id(),
+                model_applied: true,
+                fallback_reason: None,
+                discarded_text: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn spacing_reaches_the_request_the_answer_and_the_fallback() {
+        use lumen_prompts::CleanupLevel;
+        let light = IntegrityPolicy::cleanup(CleanupLevel::Light);
+        // The model is given the text already spaced.
+        let given = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        correct_with_policy(
+            &CapturingCorrector(given.clone()),
+            "我们用k8s部署",
+            DictionaryContext::default(),
+            None,
+            "system".into(),
+            0.2,
+            light,
+        )
+        .await;
+        assert_eq!(*given.lock().unwrap(), "我们用 k8s 部署");
+        // An answer that dropped the spaces gets them back.
+        let outcome = run_policy("我们用k8s部署", "我们用k8s部署。", light).await;
+        assert_eq!(outcome.result.text, "我们用 k8s 部署。");
+        // So does a fallback that only ran the local replacement rules.
+        let outcome = correct_with_policy(
+            &TimeoutCorrector,
+            "用脱肯鉴权",
+            DictionaryContext {
+                terms: vec![],
+                replacements: vec![("脱肯".into(), "Token".into())],
+            },
+            None,
+            "system".into(),
+            0.2,
+            light,
+        )
+        .await;
+        assert!(!outcome.result.model_applied);
+        assert_eq!(outcome.result.text, "用 Token 鉴权");
+        // Without a model nothing is reformatted: that is the raw text.
+        assert_eq!(
+            preprocess_only("我们用k8s部署", &DictionaryContext::default()).text,
+            "我们用k8s部署"
+        );
+    }
+
+    #[test]
+    fn latin_replacements_respect_word_boundaries() {
+        // A Latin key must not be replaced inside a longer word.
+        assert_eq!(
+            apply_replacements(
+                "I trust the rust toolchain",
+                &[("rust".into(), "Rust".into())]
+            ),
+            "I trust the Rust toolchain"
+        );
+        assert_eq!(
+            apply_replacements("call the api", &[("pi".into(), "π".into())]),
+            "call the api"
+        );
+        assert_eq!(
+            apply_replacements("用gpt4o试试", &[("gpt".into(), "GPT".into())]),
+            "用gpt4o试试"
+        );
+        // A standalone occurrence is replaced, Chinese or not around it.
+        assert_eq!(
+            apply_replacements("用go写服务", &[("go".into(), "Go".into())]),
+            "用Go写服务"
+        );
+        assert_eq!(
+            apply_replacements("用gpt试试", &[("gpt".into(), "GPT".into())]),
+            "用GPT试试"
+        );
+        // A key that ends in Chinese is guarded on its Latin side only.
+        assert_eq!(
+            apply_replacements("这个bug要修", &[("bug要".into(), "问题要".into())]),
+            "这个问题要修"
+        );
+        // A match right after a skipped one is still inside the same word.
+        for word in ["rustrust", "trustrust"] {
+            assert_eq!(
+                apply_replacements(word, &[("rust".into(), "Rust".into())]),
+                word
+            );
+        }
     }
 }

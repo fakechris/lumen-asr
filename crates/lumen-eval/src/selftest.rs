@@ -3,7 +3,9 @@
 //! exists for — a cleanup-rule regression and a diarization speaker
 //! collapse. Runs with no audio and no models on any platform.
 
+use crate::checks::CheckFailure;
 use crate::corpus::Corpus;
+use crate::corrector::{corrector_checks, CorrectorCases};
 use crate::report::{
     compare_with_baselines, BaselineEntry, Baselines, EngineBaseline, EvalReport, Hypothesis,
 };
@@ -141,6 +143,53 @@ pub fn run() -> Result<Vec<String>, String> {
     }
     performed
         .push("injected diarization collapse (3 expected, 1 found) fails the gate".to_string());
+
+    // 5. Corrector cases: the embedded text cases parse and satisfy their
+    //    invariants, every expectation holds on its own clean text, and the
+    //    checks catch an uncleaned transcript, a changed number and text
+    //    glued without spaces.
+    let cases = CorrectorCases::embedded().map_err(|e| e.to_string())?;
+    performed.push(format!("corrector cases load: {} cases", cases.cases.len()));
+    for case in &cases.cases {
+        let failures = corrector_checks(case, case.expected_clean());
+        if !failures.is_empty() {
+            return Err(format!(
+                "corrector case {} fails on its own clean text: {failures:?}",
+                case.id
+            ));
+        }
+    }
+    performed.push("corrector expectations hold on their clean text".to_string());
+
+    let filler_case = cases
+        .case("zh-filler-1")
+        .ok_or_else(|| "corrector case zh-filler-1 missing".to_string())?;
+    let uncleaned = corrector_checks(filler_case, &filler_case.input);
+    if !uncleaned
+        .iter()
+        .any(|f| matches!(f, CheckFailure::FillerLeft { .. }))
+    {
+        return Err("uncleaned transcript was NOT caught by the corrector checks".to_string());
+    }
+    let number_case = cases
+        .case("number-1")
+        .ok_or_else(|| "corrector case number-1 missing".to_string())?;
+    let changed = corrector_checks(number_case, "端口是8080，超时设成 45 秒，重试 3 次。");
+    if !changed
+        .iter()
+        .any(|f| matches!(f, CheckFailure::NumberChanged { number } if number == "30"))
+        || !changed
+            .iter()
+            .any(|f| matches!(f, CheckFailure::UnspacedCjkLatin { .. }))
+    {
+        return Err(format!(
+            "changed number or glued text was NOT caught: {changed:?}"
+        ));
+    }
+    performed.push(
+        "injected corrector regressions (filler kept, number changed, glued text) are caught"
+            .to_string(),
+    );
 
     Ok(performed)
 }
