@@ -511,14 +511,30 @@ fn same_number(found: &str, expected: &str) -> bool {
     canonical_number(found) == canonical_number(expected)
 }
 
-/// A number as its digits and its decimal point. A percent sign is dropped,
-/// and so is a comma, which only groups thousands between digits ("1,000").
-/// The point stays because it changes the value.
+/// A number without what does not change its value: a percent sign, and a
+/// comma that groups thousands ("1,000"). Everything else stays, the
+/// decimal point because it changes the value and any other comma or colon
+/// because it may ("3,0" is not 30).
 fn canonical_number(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
+    let chars: Vec<char> = value.chars().collect();
+    (0..chars.len())
+        .filter(|&index| match chars[index] {
+            '%' => false,
+            ',' => !groups_thousands(&chars, index),
+            _ => true,
+        })
+        .map(|index| chars[index])
         .collect()
+}
+
+/// A comma with a digit before it and exactly three digits after it.
+fn groups_thousands(chars: &[char], index: usize) -> bool {
+    let digit_before = index > 0 && chars[index - 1].is_ascii_digit();
+    let digits_after = chars[index + 1..]
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    digit_before && digits_after == 3
 }
 
 #[cfg(test)]
@@ -766,7 +782,14 @@ mod tests {
         assert!(!same_number("3.0%", "30"));
         assert!(!same_number("3.8", "38"));
         assert!(same_number("1,000", "1000"));
+        assert!(same_number("1,000,000", "1000000"));
         assert!(same_number("50%", "50"));
+        // A comma that does not group thousands may be a decimal point, and
+        // a colon a time: neither is dropped.
+        assert!(!same_number("3,0%", "30"));
+        assert!(!same_number("12,34", "1234"));
+        assert!(!same_number("1,2345", "12345"));
+        assert!(!same_number("14:30", "1430"));
         // For number-3 the expected values are 30 and 12.
         let cases = CorrectorCases::embedded().unwrap();
         let case = cases.case("number-3").unwrap();
