@@ -71,9 +71,11 @@ fn space_junctions(text: &str) -> String {
 
 /// Byte ranges of `text` that hold a web address. One starts at a scheme or
 /// at "www." and runs on through printable ASCII, up to a quote or bracket.
-/// Chinese characters belong to it only while the address goes on after
-/// them, as in "/中文路径/x"; a Chinese word that ends it, as in
-/// "http://run.sh的输出", is not part of it and takes a space before it.
+/// Chinese characters belong to it while the address goes on after them, as
+/// in "/中文路径/x", and inside its path or query even at its end, as in
+/// "example.com/中文" — a space inside an address breaks it. Right after the
+/// bare host they are text, as in "http://run.sh的输出", and take a space
+/// before them.
 fn url_spans(text: &str) -> Vec<(usize, usize)> {
     const STARTS: [&str; 4] = ["http://", "https://", "ftp://", "www."];
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -89,7 +91,8 @@ fn url_spans(text: &str) -> Vec<(usize, usize)> {
             position += 1;
             continue;
         };
-        let mut end = at + start.len();
+        let after_scheme = at + start.len();
+        let mut end = after_scheme;
         position += start.chars().count();
         while let Some(&(index, c)) = chars.get(position) {
             if is_han(c) {
@@ -97,14 +100,17 @@ fn url_spans(text: &str) -> Vec<(usize, usize)> {
                     .take_while(|&i| is_han(chars[i].1))
                     .last()
                     .map_or(position, |i| i + 1);
-                // The Chinese run is part of the address only when the
-                // address continues after it.
-                if !chars
+                // The Chinese run is part of the address when the address
+                // goes on after it, or when it sits in the path or query.
+                let goes_on = chars
                     .get(run_end)
-                    .is_some_and(|&(_, after)| is_address_char(after))
-                {
+                    .is_some_and(|&(_, after)| is_address_char(after));
+                let in_path = text[after_scheme..index].contains(['/', '?', '#']);
+                if !goes_on && !in_path {
                     break;
                 }
+                let last = run_end - 1;
+                end = chars[last].0 + chars[last].1.len_utf8();
                 position = run_end;
                 continue;
             }
@@ -183,11 +189,25 @@ mod tests {
             tidy("http://a.com/中文路径/x?p=1"),
             "http://a.com/中文路径/x?p=1"
         );
+        // So is one that ends the address, in its path or its query.
+        assert_eq!(tidy("https://example.com/中文"), "https://example.com/中文");
+        assert_eq!(
+            tidy("https://example.com/API中文"),
+            "https://example.com/API中文"
+        );
+        assert_eq!(
+            tidy("见https://a.com/search?q=中文"),
+            "见 https://a.com/search?q=中文"
+        );
+        // What follows an address with a path stays with it: a space inside
+        // an address breaks it, a missing one before a trailing word only
+        // looks odd.
         assert_eq!(
             tidy("看https://a.com/中文路径/x?p=1了"),
-            "看 https://a.com/中文路径/x?p=1 了"
+            "看 https://a.com/中文路径/x?p=1了"
         );
-        // A Chinese word that ends the address is text, and gets its spaces.
+        // Right after the bare host, a Chinese word is text and gets its
+        // spaces.
         assert_eq!(
             tidy("跑一下http://run.sh的输出看看"),
             "跑一下 http://run.sh 的输出看看"

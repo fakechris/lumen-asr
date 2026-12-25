@@ -887,9 +887,12 @@ fn protected_tokens(text: &str) -> Vec<ProtectedToken> {
     let mut current = String::new();
     for index in 0..=chars.len() {
         let value = chars.get(index).copied().unwrap_or(' ');
-        // A number and the unit letter glued to it, as in “五G” or “5G”, are
-        // one token. Spacing may put a space between the two, which must not
-        // split the token and drop its protection.
+        // A number and the unit letter after it are one token, whether the
+        // two were glued (“五G”, “5G”) or spacing has put a space between
+        // them (“5 g”); the space must not split the token and drop its
+        // protection. Only a lone letter is such a unit: an ordinary word
+        // after a number (“3 um apples”) stays on its own, so a filler
+        // removed there is still allowed.
         if value == ' '
             && !current.is_empty()
             && current
@@ -898,6 +901,9 @@ fn protected_tokens(text: &str) -> Vec<ProtectedToken> {
             && chars
                 .get(index + 1)
                 .is_some_and(|next| next.is_ascii_alphabetic())
+            && !chars
+                .get(index + 2)
+                .is_some_and(|next| next.is_ascii_alphanumeric())
         {
             continue;
         }
@@ -1402,9 +1408,14 @@ mod tests {
         assert!(preserves_protected_tokens("内存是五G", "内存是 5 g"));
         assert!(preserves_protected_tokens("内存是 5G", "内存是 5 g"));
         assert!(!preserves_protected_tokens("内存是五G", "内存是 6 g"));
-        // A number before an ordinary Chinese word is not joined to anything.
+        // A number before an ordinary Chinese word is not joined to anything,
+        // nor before an English word: the filler after the number may go.
         assert!(preserves_protected_tokens("要 3 个人", "要 3 个人"));
         assert!(!preserves_protected_tokens("要 3 个人", "要 5 个人"));
+        assert!(preserves_protected_tokens(
+            "I need 3 um apples",
+            "I need 3 apples"
+        ));
     }
 
     #[test]

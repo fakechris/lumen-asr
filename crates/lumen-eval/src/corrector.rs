@@ -447,7 +447,8 @@ fn number_tokens(text: &str) -> Vec<String> {
 /// it is read by its place (“三百五十” is 350). A run of three or more digits
 /// with no place in it was read one digit at a time — a year, a room, a
 /// phone number (“二零二六” is 2026, not 6) — and is read so here. A 点
-/// between digits is a decimal point.
+/// between digits is a decimal point (“三点五” is 3.5), unless it separates
+/// an hour from its minutes (“两点三十分” is 2 and 30).
 fn read_numbers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -456,7 +457,11 @@ fn read_numbers(text: &str) -> String {
         let c = chars[index];
         let after_a_digit = out.chars().next_back().is_some_and(is_digit);
         let before_a_digit = chars.get(index + 1).is_some_and(|next| is_digit(*next));
-        if c == '点' && after_a_digit && before_a_digit {
+        if c == '点'
+            && after_a_digit
+            && before_a_digit
+            && !separates_hour_from_minutes(&chars, index)
+        {
             out.push('.');
             index += 1;
             continue;
@@ -467,9 +472,7 @@ fn read_numbers(text: &str) -> String {
             continue;
         }
         let start = index;
-        while index < chars.len()
-            && (chinese_digit(chars[index]).is_some() || PLACE.contains(&chars[index]))
-        {
+        while index < chars.len() && is_numeral(chars[index]) {
             index += 1;
         }
         let run = &chars[start..index];
@@ -487,6 +490,20 @@ const PLACE: &[char] = &['十', '百', '千'];
 
 fn is_digit(c: char) -> bool {
     c.is_ascii_digit() || chinese_digit(c).is_some()
+}
+
+fn is_numeral(c: char) -> bool {
+    chinese_digit(c).is_some() || PLACE.contains(&c)
+}
+
+/// A 点 at `point` followed by a number that ends in 分 (“两点三十分”) tells
+/// hours from minutes. “三点五分钟” does not: that is three and a half
+/// minutes.
+fn separates_hour_from_minutes(chars: &[char], point: usize) -> bool {
+    let Some(minutes_end) = (point + 1..chars.len()).find(|&i| !is_numeral(chars[i])) else {
+        return false;
+    };
+    chars.get(minutes_end) == Some(&'分') && chars.get(minutes_end + 1) != Some(&'钟')
 }
 
 fn chinese_digit(c: char) -> Option<char> {
@@ -817,7 +834,19 @@ mod tests {
         assert_eq!(read_numbers("两千零二十四"), "2024");
         // A 点 between digits is the decimal point.
         assert_eq!(read_numbers("涨了三点五个点"), "涨了3.5个点");
+        assert_eq!(read_numbers("等了三点五分钟"), "等了3.5分钟");
         assert_eq!(read_numbers("八点了"), "8点了");
+        // Unless it tells an hour from its minutes.
+        assert_eq!(
+            read_numbers("会议在下午两点三十分开始。"),
+            "会议在下午2点30分开始。"
+        );
+        let json = r#"{"version":1,"cases":[{"id":"time","set":"number","input":"会议在下午两点三十分开始。","must":["会议"],"numbers":["2","30"]}]}"#;
+        let cases =
+            CorrectorCases::from_json(json).expect("a clock time in Chinese numerals validates");
+        assert!(
+            corrector_checks(cases.case("time").unwrap(), "会议在下午 2 点 30 分开始。").is_empty()
+        );
 
         let json = r#"{"version":1,"cases":[{"id":"year","set":"number","input":"今年是二零二六年。","must":["今年"],"numbers":["2026"]}]}"#;
         let cases = CorrectorCases::from_json(json).expect("a digit-by-digit year validates");
