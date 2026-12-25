@@ -134,6 +134,21 @@ pub fn dictionary_run_identity(
     }
 }
 
+/// Where a built corrector sends its requests: the address in the settings,
+/// or the provider's own when none is given.
+pub fn effective_base_url(cfg: &CorrectorConfig) -> Result<String, String> {
+    if !cfg.base_url.trim().is_empty() {
+        return Ok(cfg.base_url.clone());
+    }
+    match cfg.provider.as_str() {
+        "ollama" => Ok("http://127.0.0.1:11434/v1".into()),
+        _ => crate::provider_presets::llm_preset_by_id(&cfg.provider)
+            .map(|preset| preset.base_url)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| "base_url required for online corrector".to_string()),
+    }
+}
+
 /// Build a boxed corrector from settings. `None` provider uses NullCorrector.
 pub fn build_corrector(cfg: &CorrectorConfig) -> Result<Box<dyn Corrector + Send + Sync>, String> {
     if !cfg.enabled || cfg.provider == "none" {
@@ -147,20 +162,7 @@ pub fn build_corrector(cfg: &CorrectorConfig) -> Result<Box<dyn Corrector + Send
         _ => CorrectorEngineId::OpenAiCompatible,
     };
 
-    let base_url = if cfg.base_url.trim().is_empty() {
-        match engine_id {
-            CorrectorEngineId::Ollama => "http://127.0.0.1:11434/v1".into(),
-            _ => {
-                // Fill from preset defaults when user only picked provider id.
-                crate::provider_presets::llm_preset_by_id(&cfg.provider)
-                    .map(|p| p.base_url)
-                    .filter(|u| !u.is_empty())
-                    .ok_or_else(|| "base_url required for online corrector".to_string())?
-            }
-        }
-    } else {
-        cfg.base_url.clone()
-    };
+    let base_url = effective_base_url(cfg)?;
 
     let model = effective_model(cfg);
 
@@ -177,7 +179,9 @@ pub fn build_corrector(cfg: &CorrectorConfig) -> Result<Box<dyn Corrector + Send
         .map_err(|e| e.to_string())
 }
 
-fn effective_model(cfg: &CorrectorConfig) -> String {
+/// The model asked for: the one in the settings, or the provider's own when
+/// none is given.
+pub(crate) fn effective_model(cfg: &CorrectorConfig) -> String {
     if cfg.model.trim().is_empty() {
         crate::provider_presets::llm_preset_by_id(&cfg.provider)
             .map(|p| p.default_model)
@@ -289,6 +293,36 @@ mod tests {
         assert_eq!(first.prompt_hash, second.prompt_hash);
         assert_eq!(first.prompt_hash_algorithm.as_deref(), Some("blake3"));
         assert!((first.temperature.unwrap() - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_provider_without_an_address_goes_to_its_own_endpoint() {
+        let mut cfg = CorrectorConfig::default();
+        // The default config points at the local Ollama.
+        assert_eq!(
+            effective_base_url(&cfg).as_deref(),
+            Ok("http://127.0.0.1:11434/v1")
+        );
+        // A provider picked without an address or a model uses its own.
+        cfg.provider = "deepseek".into();
+        cfg.base_url.clear();
+        cfg.model.clear();
+        assert_eq!(
+            effective_base_url(&cfg).as_deref(),
+            Ok("https://api.deepseek.com/v1")
+        );
+        assert_eq!(effective_model(&cfg), "deepseek-chat");
+        // An address given wins over the provider's.
+        cfg.base_url = "http://127.0.0.1:8080/v1".into();
+        assert_eq!(
+            effective_base_url(&cfg).as_deref(),
+            Ok("http://127.0.0.1:8080/v1")
+        );
+        // A provider nobody knows cannot be called without an address.
+        cfg.provider = "nowhere".into();
+        cfg.base_url.clear();
+        assert!(effective_base_url(&cfg).is_err());
+        assert!(build_corrector(&cfg).is_err());
     }
 
     #[test]

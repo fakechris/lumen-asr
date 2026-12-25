@@ -23,6 +23,13 @@ pub fn preprocess(text: &str) -> String {
 /// Korean do not use those spaces.
 const HAN: &str = r"\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{F900}-\u{FAFF}\u{20000}-\u{3FFFF}";
 
+fn is_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF
+    )
+}
+
 static HAN_BEFORE_LATIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"([{HAN}])[ \t]*([A-Za-z0-9])")).unwrap());
 /// A percent sign belongs to the number before it: "50%左右" is "50% 左右".
@@ -33,10 +40,89 @@ static LATIN_BEFORE_HAN: LazyLock<Regex> =
 /// Latin letter or a digit. Done in code rather than asked of a model, so
 /// the text is spaced the same whichever model answered — or none did.
 /// Existing spaces at those junctions are normalized to one; line breaks,
-/// punctuation and everything inside a Latin run are left alone.
+/// punctuation, web addresses and everything inside a Latin run are left
+/// alone.
 pub fn tidy_cjk_latin_spacing(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in url_spans(text) {
+        out.push_str(&space_junctions(&text[cursor..start]));
+        // An address begins and ends with a Latin character, so it takes a
+        // space against a Chinese neighbour like any other.
+        if text[..start].chars().next_back().is_some_and(is_han) {
+            out.push(' ');
+        }
+        out.push_str(&text[start..end]);
+        if text[end..].chars().next().is_some_and(is_han) {
+            out.push(' ');
+        }
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&space_junctions(&text[cursor..]));
+    }
+    out
+}
+
+fn space_junctions(text: &str) -> String {
     let spaced = HAN_BEFORE_LATIN.replace_all(text, "$1 $2");
     LATIN_BEFORE_HAN.replace_all(&spaced, "$1 $2").into_owned()
+}
+
+/// Byte ranges of `text` that hold a web address. One starts at a scheme or
+/// at "www." and runs on through printable ASCII, up to a quote or bracket.
+/// Chinese characters belong to it only while the address goes on after
+/// them, as in "/中文路径/x"; a Chinese word that ends it, as in
+/// "http://run.sh的输出", is not part of it and takes a space before it.
+fn url_spans(text: &str) -> Vec<(usize, usize)> {
+    const STARTS: [&str; 4] = ["http://", "https://", "ftp://", "www."];
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut spans = Vec::new();
+    let mut position = 0;
+    while position < chars.len() {
+        let at = chars[position].0;
+        let rest = &text[at..];
+        let Some(start) = STARTS.iter().find(|start| {
+            rest.get(..start.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(start))
+        }) else {
+            position += 1;
+            continue;
+        };
+        let mut end = at + start.len();
+        position += start.chars().count();
+        while let Some(&(index, c)) = chars.get(position) {
+            if is_han(c) {
+                let run_end = (position..chars.len())
+                    .take_while(|&i| is_han(chars[i].1))
+                    .last()
+                    .map_or(position, |i| i + 1);
+                // The Chinese run is part of the address only when the
+                // address continues after it.
+                if !chars
+                    .get(run_end)
+                    .is_some_and(|&(_, after)| is_address_char(after))
+                {
+                    break;
+                }
+                position = run_end;
+                continue;
+            }
+            if !is_address_char(c) {
+                break;
+            }
+            position += 1;
+            end = index + c.len_utf8();
+        }
+        spans.push((at, end));
+    }
+    spans
+}
+
+/// A character a web address may be made of, other than the quotes and
+/// brackets that end it.
+fn is_address_char(c: char) -> bool {
+    c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '<' | '>' | '`' | '[' | ']' | '{' | '}')
 }
 
 #[cfg(test)]
@@ -73,22 +159,41 @@ mod tests {
     }
 
     #[test]
-    fn punctuation_urls_and_other_scripts_are_left_alone() {
+    fn punctuation_and_other_scripts_are_left_alone() {
         let tidy = tidy_cjk_latin_spacing;
         assert_eq!(
             tidy("这个 PR，我看过了。（SGLang）"),
             "这个 PR，我看过了。（SGLang）"
         );
-        assert_eq!(
-            tidy("http://a.com/中文路径/x?p=1"),
-            "http://a.com/中文路径/x?p=1"
-        );
         assert_eq!(tidy("zhangsan@example.com"), "zhangsan@example.com");
         // A line break is not a place for a space.
         assert_eq!(tidy("第一\nEnglish"), "第一\nEnglish");
         // Japanese and Korean keep their own conventions.
-        assert_eq!(tidy("JSONパース를한다"), "JSONパース를한다");
+        assert_eq!(tidy("JSONパースを한다"), "JSONパースを한다");
         // Full-width letters are not Latin.
         assert_eq!(tidy("用ＡＢＣ跑"), "用ＡＢＣ跑");
+    }
+
+    #[test]
+    fn web_addresses_are_not_spaced() {
+        let tidy = tidy_cjk_latin_spacing;
+        // A Chinese path segment followed by more address is one address.
+        assert_eq!(tidy("http://a.com/中文abc"), "http://a.com/中文abc");
+        assert_eq!(
+            tidy("http://a.com/中文路径/x?p=1"),
+            "http://a.com/中文路径/x?p=1"
+        );
+        assert_eq!(
+            tidy("看https://a.com/中文路径/x?p=1了"),
+            "看 https://a.com/中文路径/x?p=1 了"
+        );
+        // A Chinese word that ends the address is text, and gets its spaces.
+        assert_eq!(
+            tidy("跑一下http://run.sh的输出看看"),
+            "跑一下 http://run.sh 的输出看看"
+        );
+        assert_eq!(tidy("www.example.com中文"), "www.example.com 中文");
+        // The address stops at a closing quote or bracket.
+        assert_eq!(tidy("（http://a.com/x）这个"), "（http://a.com/x）这个");
     }
 }

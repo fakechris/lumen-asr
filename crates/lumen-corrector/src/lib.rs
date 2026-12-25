@@ -104,6 +104,28 @@ impl CorrectorFallbackReason {
             Self::Other => "other",
         }
     }
+
+    /// True when the model answered and its text was then refused as
+    /// untrustworthy; false when no model text arrived at all.
+    pub fn refused_output(self) -> bool {
+        matches!(
+            self,
+            Self::OutputExpanded
+                | Self::OutputTruncated
+                | Self::OutputForeignContent
+                | Self::QuotedPayloadInjected
+                | Self::ContextProtectedTokenMismatch
+                | Self::ContextSafetyMarkerMismatch
+                | Self::ContextUnicodeSeparator
+                | Self::ContextEmptyMismatch
+                | Self::ContextContentTooLong
+                | Self::ContextExcessiveGrowth
+                | Self::ContextExcessiveShrink
+                | Self::ContextLowOverlap
+                | Self::ContextExcessiveEditDistance
+                | Self::ContextIntegrityRejected
+        )
+    }
 }
 
 impl CorrectorError {
@@ -621,14 +643,17 @@ fn validate_general_integrity(
     // can refuse it; only quoted content it invented still can.
     if policy.translate {
         let mut warnings = Vec::new();
-        if long_enough
-            && (output_chars > input_chars * TRANSLATE_LENGTH_RATIO
-                || output_chars < input_chars / TRANSLATE_LENGTH_RATIO)
-        {
-            warnings.push(CorrectorWarning::OutputLength {
-                input_chars,
-                output_chars,
-            });
+        if long_enough {
+            // Compared by cross-multiplication: dividing would round a short
+            // input down to nothing and let a one-character fragment pass.
+            let (input, output) = (input_chars as u128, output_chars as u128);
+            let ratio = TRANSLATE_LENGTH_RATIO as u128;
+            if output > input * ratio || output * ratio < input {
+                warnings.push(CorrectorWarning::OutputLength {
+                    input_chars,
+                    output_chars,
+                });
+            }
         }
         reject_quoted_payload(input, output_trimmed)?;
         return Ok(warnings);
@@ -857,9 +882,25 @@ fn protected_tokens(text: &str) -> Vec<ProtectedToken> {
             || matches!(value, '.' | '_' | ':' | '/' | '-')
     }
 
+    let chars: Vec<char> = text.chars().collect();
     let mut result = Vec::new();
     let mut current = String::new();
-    for value in text.chars().chain(std::iter::once(' ')) {
+    for index in 0..=chars.len() {
+        let value = chars.get(index).copied().unwrap_or(' ');
+        // A number and the unit letter glued to it, as in “五G” or “5G”, are
+        // one token. Spacing may put a space between the two, which must not
+        // split the token and drop its protection.
+        if value == ' '
+            && !current.is_empty()
+            && current
+                .chars()
+                .all(|value| value.is_ascii_digit() || spoken_digit(value).is_some())
+            && chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_alphabetic())
+        {
+            continue;
+        }
         if token_char(value) {
             current.push(value);
             continue;
@@ -934,8 +975,13 @@ fn replace_whole_form(text: &str, from: &str, to: &str) -> String {
     while let Some(index) = rest.find(from) {
         let (before, matched) = rest.split_at(index);
         let after = &matched[from.len()..];
-        let starts_free =
-            !guard_start || before.chars().next_back().is_none_or(|c| !is_word_char(c));
+        // The left neighbour is read from the whole text: a match skipped
+        // just before must not make this one look like it starts a word.
+        let starts_free = !guard_start
+            || text[..text.len() - rest.len() + index]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
         let ends_free = !guard_end || after.chars().next().is_none_or(|c| !is_word_char(c));
         out.push_str(before);
         out.push_str(if starts_free && ends_free { to } else { from });
@@ -1351,6 +1397,14 @@ mod tests {
         assert!(preserves_protected_tokens("这是一个测试", "这是个测试"));
         assert!(!preserves_protected_tokens("端口 52341", "端口 523416"));
         assert!(!preserves_protected_tokens("没有数字", "新增 7"));
+        // A number and its unit letter stay one token across the space that
+        // may sit between them, whichever script the number was in.
+        assert!(preserves_protected_tokens("内存是五G", "内存是 5 g"));
+        assert!(preserves_protected_tokens("内存是 5G", "内存是 5 g"));
+        assert!(!preserves_protected_tokens("内存是五G", "内存是 6 g"));
+        // A number before an ordinary Chinese word is not joined to anything.
+        assert!(preserves_protected_tokens("要 3 个人", "要 3 个人"));
+        assert!(!preserves_protected_tokens("要 3 个人", "要 5 个人"));
     }
 
     #[test]
@@ -1575,6 +1629,17 @@ mod tests {
             ),
             Err(CorrectorFallbackReason::QuotedPayloadInjected)
         );
+        // A short input still has a ratio: one character for fifteen is a
+        // fragment, not a rounding error.
+        let short = "The weather is ok.";
+        let short_chars = short.chars().filter(|c| *c != ' ').count();
+        assert_eq!(
+            validate_general_integrity(short, "好", translate),
+            Ok(vec![CorrectorWarning::OutputLength {
+                input_chars: short_chars,
+                output_chars: 1,
+            }])
+        );
     }
 
     #[tokio::test]
@@ -1698,5 +1763,12 @@ mod tests {
             apply_replacements("这个bug要修", &[("bug要".into(), "问题要".into())]),
             "这个问题要修"
         );
+        // A match right after a skipped one is still inside the same word.
+        for word in ["rustrust", "trustrust"] {
+            assert_eq!(
+                apply_replacements(word, &[("rust".into(), "Rust".into())]),
+                word
+            );
+        }
     }
 }

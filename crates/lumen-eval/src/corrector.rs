@@ -19,14 +19,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use crate::checks::{invented_tokens, language_drift, normalized_contains, CheckFailure};
+use crate::checks::{
+    invented_tokens, language_drift, normalized_contains, script_letters, zh_share, CheckFailure,
+    LANGUAGE_DRIFT_POINTS,
+};
 use crate::normalize::{normalize_keep_fillers, replace_chinese_numerals};
 
 pub const CORRECTOR_CASES_JSON: &str = include_str!("../data/corrector-cases.json");
-
-/// Fallback reasons for which model text arrived and was then refused as
-/// untrustworthy. Any other fallback means no model text came at all.
-const INTEGRITY_REJECTION_PREFIXES: &[&str] = &["output-", "quoted-payload", "context_"];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CorrectorCases {
@@ -166,7 +165,7 @@ impl CorrectorCases {
                     )));
                 }
             }
-            let expected_numbers = number_tokens(&replace_chinese_numerals(expected));
+            let expected_numbers = number_tokens(&read_numbers(expected));
             for number in &case.numbers {
                 if number.trim().is_empty()
                     || !expected_numbers
@@ -245,10 +244,12 @@ pub fn corrector_checks(case: &CorrectorCase, output: &str) -> Vec<CheckFailure>
         }
         if let Some(drift) = language_drift(&case.input, output) {
             failures.push(drift);
+        } else if let Some(drift) = english_answered_in_chinese(&case.input, output) {
+            failures.push(drift);
         }
     }
 
-    let output_numbers = number_tokens(&replace_chinese_numerals(output));
+    let output_numbers = number_tokens(&read_numbers(output));
     for number in &case.numbers {
         if !output_numbers
             .iter()
@@ -286,6 +287,9 @@ pub struct CorrectorCaseOutcome {
     /// False when no model text arrived or it was refused, and the
     /// preprocessed input was inserted instead.
     pub model_applied: bool,
+    /// The model answered and its text was refused as untrustworthy.
+    #[serde(default)]
+    pub answer_refused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -314,6 +318,8 @@ pub struct SetPass {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CorrectorReport {
     pub engine: String,
+    /// Where the requests were actually sent.
+    pub endpoint: String,
     pub cleanup: String,
     pub temperature: Option<f64>,
     pub cases: Vec<CorrectorCaseOutcome>,
@@ -345,16 +351,13 @@ impl CorrectorReport {
 
     /// True when not one case got a model answer because none arrived —
     /// the endpoint is down or misconfigured, so the numbers mean nothing.
+    /// Answers that arrived and were refused do not count as silence.
     pub fn model_unreachable(&self) -> bool {
         !self.cases.is_empty()
-            && self.cases.iter().all(|case| {
-                !case.model_applied
-                    && !case.fallback_reason.as_deref().is_some_and(|reason| {
-                        INTEGRITY_REJECTION_PREFIXES
-                            .iter()
-                            .any(|prefix| reason.starts_with(prefix))
-                    })
-            })
+            && self
+                .cases
+                .iter()
+                .all(|case| !case.model_applied && !case.answer_refused)
     }
 }
 
@@ -391,6 +394,21 @@ pub fn glued_cjk_latin_count(text: &str) -> usize {
         .count()
 }
 
+/// An English dictation that came back in Chinese. [`language_drift`] cannot
+/// see it: it measures how far the Chinese share moved, and an English
+/// input's share is zero. So the output is looked at on its own, against the
+/// same distance. A dictation with no letters at all is still left alone.
+fn english_answered_in_chinese(input: &str, output: &str) -> Option<CheckFailure> {
+    let (input_cjk, input_latin) = script_letters(input);
+    let output_share = zh_share(output);
+    (input_cjk == 0 && input_latin > 0 && output_share > LANGUAGE_DRIFT_POINTS).then(|| {
+        CheckFailure::LanguageDrift {
+            input_zh_share: 0.0,
+            output_zh_share: (output_share * 100.0).round() / 100.0,
+        }
+    })
+}
+
 /// Digit tokens of `text`: a run of digits that may hold single `.`, `:`
 /// or `,` separators between digits and may end in `%`.
 fn number_tokens(text: &str) -> Vec<String> {
@@ -425,15 +443,82 @@ fn number_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
-/// `1,000` and `1000` are the same number; `45` and `30` are not.
+/// `text` with its Chinese numerals read as digits. A number with a place in
+/// it is read by its place (“三百五十” is 350). A run of three or more digits
+/// with no place in it was read one digit at a time — a year, a room, a
+/// phone number (“二零二六” is 2026, not 6) — and is read so here. A 点
+/// between digits is a decimal point.
+fn read_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        let after_a_digit = out.chars().next_back().is_some_and(is_digit);
+        let before_a_digit = chars.get(index + 1).is_some_and(|next| is_digit(*next));
+        if c == '点' && after_a_digit && before_a_digit {
+            out.push('.');
+            index += 1;
+            continue;
+        }
+        if chinese_digit(c).is_none() {
+            out.push(c);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len()
+            && (chinese_digit(chars[index]).is_some() || PLACE.contains(&chars[index]))
+        {
+            index += 1;
+        }
+        let run = &chars[start..index];
+        let digits_only = run.iter().all(|c| chinese_digit(*c).is_some());
+        if digits_only && run.len() >= 3 {
+            out.extend(run.iter().filter_map(|c| chinese_digit(*c)));
+        } else {
+            out.extend(run.iter());
+        }
+    }
+    replace_chinese_numerals(&out)
+}
+
+const PLACE: &[char] = &['十', '百', '千'];
+
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit() || chinese_digit(c).is_some()
+}
+
+fn chinese_digit(c: char) -> Option<char> {
+    Some(match c {
+        '零' | '〇' => '0',
+        '一' => '1',
+        '二' | '两' => '2',
+        '三' => '3',
+        '四' => '4',
+        '五' => '5',
+        '六' => '6',
+        '七' => '7',
+        '八' => '8',
+        '九' => '9',
+        _ => return None,
+    })
+}
+
+/// `1,000` and `1000` are the same number, and so are `50%` and `50`; `45`
+/// and `30` are not, and neither are `3.8` and `38`.
 fn same_number(found: &str, expected: &str) -> bool {
-    let digits = |value: &str| {
-        value
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-    };
-    digits(found) == digits(expected)
+    canonical_number(found) == canonical_number(expected)
+}
+
+/// A number as its digits and its decimal point. A percent sign is dropped,
+/// and so is a comma, which only groups thousands between digits ("1,000").
+/// The point stays because it changes the value.
+fn canonical_number(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect()
 }
 
 #[cfg(test)]
@@ -619,6 +704,7 @@ mod tests {
                     input: String::new(),
                     output: String::new(),
                     model_applied: applied,
+                    answer_refused: false,
                     fallback_reason: reason.map(str::to_string),
                     warnings: Vec::new(),
                     elapsed_ms: 1.0,
@@ -627,6 +713,7 @@ mod tests {
             };
         let report = CorrectorReport {
             engine: "test".into(),
+            endpoint: "http://127.0.0.1:11434/v1".into(),
             cleanup: "light".into(),
             temperature: Some(0.1),
             cases: vec![
@@ -650,7 +737,9 @@ mod tests {
             (3, 1, 1)
         );
 
-        let down = CorrectorReport {
+        // Not one answer arrived: the endpoint is down or set wrong, and the
+        // numbers mean nothing.
+        let mut down = CorrectorReport {
             cases: vec![
                 outcome("a", false, Some("http"), vec![]),
                 outcome("b", false, Some("timeout"), vec![]),
@@ -658,5 +747,90 @@ mod tests {
             ..report
         };
         assert!(down.model_unreachable());
+
+        // An answer that arrived and was refused is the model's doing. The
+        // run is still report-only, so the refusals can be read.
+        down.cases = vec![outcome("b", false, Some("output_truncated"), vec![])];
+        assert!(down.model_unreachable());
+        down.cases[0].answer_refused = true;
+        assert!(!down.model_unreachable());
+        assert_eq!((down.fallbacks(), down.passed()), (1, 0));
+
+        // A report with nothing in it says nothing about the endpoint.
+        down.cases.clear();
+        assert!(!down.model_unreachable());
+    }
+
+    #[test]
+    fn a_decimal_point_is_part_of_the_number() {
+        assert!(!same_number("3.0%", "30"));
+        assert!(!same_number("3.8", "38"));
+        assert!(same_number("1,000", "1000"));
+        assert!(same_number("50%", "50"));
+        // For number-3 the expected values are 30 and 12.
+        let cases = CorrectorCases::embedded().unwrap();
+        let case = cases.case("number-3").unwrap();
+        let changed: Vec<String> = corrector_checks(case, "占比从 3.0% 降到了 1.2%。")
+            .into_iter()
+            .filter_map(|f| match f {
+                CheckFailure::NumberChanged { number } => Some(number),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changed, vec!["30", "12"]);
+    }
+
+    #[test]
+    fn digits_read_one_at_a_time_count_as_them() {
+        // A year, a room, a phone number: each digit said, no place in it.
+        assert_eq!(read_numbers("今年是二零二六年。"), "今年是2026年。");
+        assert_eq!(read_numbers("房间是三零二。"), "房间是302。");
+        assert_eq!(
+            number_tokens(&read_numbers("电话是一三八零零一三八零零零。")),
+            vec!["13800138000"]
+        );
+        // A number with a place in it still reads by its place.
+        assert_eq!(read_numbers("三百五十"), "350");
+        assert_eq!(read_numbers("两千零二十四"), "2024");
+        // A 点 between digits is the decimal point.
+        assert_eq!(read_numbers("涨了三点五个点"), "涨了3.5个点");
+        assert_eq!(read_numbers("八点了"), "8点了");
+
+        let json = r#"{"version":1,"cases":[{"id":"year","set":"number","input":"今年是二零二六年。","must":["今年"],"numbers":["2026"]}]}"#;
+        let cases = CorrectorCases::from_json(json).expect("a digit-by-digit year validates");
+        let case = cases.case("year").unwrap();
+        assert!(corrector_checks(case, "今年是 2026 年。").is_empty());
+        assert_eq!(
+            corrector_checks(case, "今年是 2025 年。"),
+            vec![CheckFailure::NumberChanged {
+                number: "2026".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn english_answered_in_chinese_is_drift() {
+        let json = r#"{"version":1,"cases":[{"id":"en","set":"en","input":"The weather is ok.","must_not":["um"]}]}"#;
+        let cases = CorrectorCases::from_json(json).unwrap();
+        let case = cases.case("en").unwrap();
+        assert!(corrector_checks(case, "The weather is OK.").is_empty());
+        // One character is under the invented-token threshold, so only the
+        // language check can catch this.
+        assert_eq!(
+            corrector_checks(case, "好"),
+            vec![CheckFailure::LanguageDrift {
+                input_zh_share: 0.0,
+                output_zh_share: 1.0
+            }]
+        );
+        // A stray Chinese word in an English sentence is within the same
+        // distance a Chinese dictation is allowed.
+        let stray = corrector_checks(case, "The weather is 好.");
+        assert!(stray.is_empty(), "{stray:?}");
+
+        // A dictation with no letters at all is not judged on its language.
+        let json = r#"{"version":1,"cases":[{"id":"none","set":"number","input":"2026。","numbers":["2026"]}]}"#;
+        let cases = CorrectorCases::from_json(json).unwrap();
+        assert!(corrector_checks(cases.case("none").unwrap(), "二零二六年。").is_empty());
     }
 }

@@ -69,8 +69,12 @@ pub fn count_speaker_labels(segments: &[(String, f64, f64)]) -> u32 {
         .len() as u32
 }
 
-/// Fraction of CJK characters among CJK characters plus Latin letters.
-fn zh_share(text: &str) -> f64 {
+/// How far the Chinese share may move before an output is in another
+/// language than the text spoken.
+pub(crate) const LANGUAGE_DRIFT_POINTS: f64 = 0.30;
+
+/// The Chinese characters and the Latin letters in `text`, counted.
+pub(crate) fn script_letters(text: &str) -> (usize, usize) {
     let mut cjk = 0usize;
     let mut latin = 0usize;
     for c in text.chars() {
@@ -80,6 +84,12 @@ fn zh_share(text: &str) -> f64 {
             latin += 1;
         }
     }
+    (cjk, latin)
+}
+
+/// Fraction of CJK characters among CJK characters plus Latin letters.
+pub(crate) fn zh_share(text: &str) -> f64 {
+    let (cjk, latin) = script_letters(text);
     if cjk + latin == 0 {
         return 0.0;
     }
@@ -182,7 +192,7 @@ pub(crate) fn invented_tokens(
 pub(crate) fn language_drift(raw_text: &str, hypothesis: &str) -> Option<CheckFailure> {
     let input_share = zh_share(raw_text);
     let output_share = zh_share(hypothesis);
-    ((input_share - output_share).abs() > 0.30 && input_share > 0.05).then(|| {
+    ((input_share - output_share).abs() > LANGUAGE_DRIFT_POINTS && input_share > 0.05).then(|| {
         CheckFailure::LanguageDrift {
             input_zh_share: (input_share * 100.0).round() / 100.0,
             output_zh_share: (output_share * 100.0).round() / 100.0,

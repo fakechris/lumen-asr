@@ -57,11 +57,12 @@ cargo build -p lumen-asr-desktop
 ./target/debug/lumen-asr-desktop eval corrector --cleanup light        # 指定整理强度
 ./target/debug/lumen-asr-desktop eval corrector --set mix --set spacing --out corrector.json
 ./target/debug/lumen-asr-desktop eval corrector --provider <id> --model <model>   # 云端纠正器
+LUMEN_EVAL_CORRECTOR_API_KEY=<key> ./target/debug/lumen-asr-desktop eval corrector --provider deepseek
 ```
 
-- 用的是默认配置，不读你的设置和钥匙串；云端纠正器的 key 只从环境变量 `LUMEN_CORRECTOR_API_KEY` 读。`--provider` / `--model` / `--base-url` 换纠正器，`--cases <file>` 换用例集，`--case <id>` 只跑一条，`--repeat <n>` 每条重复几次。
-- 报告逐条给出输出、模型输出是否被采用、回退原因、告警、耗时和没满足的期望；`passed` 要求模型输出被采用且期望全部满足。
-- 目前没有基线，只报数不拦截。退出码：`0` 跑完，`1` 没有任何用例拿到模型输出（纠正器没起来或配置不对，数字没有意义），`2` 用法错误。
+- 用的是默认配置，不读你的设置和钥匙串，也不读应用自己的 key（`LUMEN_CORRECTOR_API_KEY`）。`--provider` 换纠正器：用它自己的地址和默认模型，`--model` / `--base-url` 再覆盖；需要 key 的 provider 只从 `LUMEN_EVAL_CORRECTOR_API_KEY` 读，key 只发给命令行点名的目的地。`--cases <file>` 换用例集，`--case <id>` 只跑一条，`--repeat <n>` 每条重复几次。
+- 报告逐条给出输出、模型输出是否被采用、回退原因、告警、耗时和没满足的期望；`passed` 要求模型输出被采用且期望全部满足。报告的 `endpoint` 是请求实际发往的地址，`engine` 是实际请求的模型。
+- 目前没有基线，只报数不拦截。退出码：`0` 跑完，`1` 没有任何用例拿到模型回答（纠正器没起来或配置不对，数字没有意义），`2` 用法错误。模型回答了但输出被校验拒掉的算回答到了，仍是 `0`，逐条的 `answer_refused` 会标出来。
 - 本地模型内存吃紧时会大面积超时。看到回退原因几乎都是 `timeout`，就换一台机器或云端模型再跑。
 
 ## CI

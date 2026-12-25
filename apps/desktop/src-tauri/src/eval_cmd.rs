@@ -36,8 +36,10 @@ use lumen_eval::report::{compare_with_baselines, Baselines, EvalReport, Hypothes
 use lumen_eval::{Corpus, BASELINES_JSON};
 use lumen_prompts::IntentSpec;
 
-use crate::config::AppConfig;
-use crate::corrector_svc::run_correct_with_intent_and_context;
+use crate::config::{AppConfig, CorrectorConfig};
+use crate::corrector_svc::{
+    effective_base_url, effective_model, run_correct_with_intent_and_context,
+};
 use crate::headless::{build_engine, EngineChoice};
 
 const USAGE: &str = "eval <synth|asr|corrector|selftest> [options]
@@ -48,7 +50,15 @@ const USAGE: &str = "eval <synth|asr|corrector|selftest> [options]
   corrector  [--provider <id>] [--model <id>] [--base-url <url>]
              [--cleanup <light|medium|strong>] [--cases <file>]
              [--set <name>]... [--case <id>]... [--repeat <n>] [--out <report.json>]
+             local Ollama by default; --provider uses that provider's own
+             address and model, and a key for it from LUMEN_EVAL_CORRECTOR_API_KEY
   selftest";
+
+/// The only key `eval corrector` may send. The app's own key
+/// (`LUMEN_CORRECTOR_API_KEY`) is never read: a run takes its destination
+/// from the command line, and a key meant for the configured one must not
+/// follow it there.
+const EVAL_KEY_ENV: &str = "LUMEN_EVAL_CORRECTOR_API_KEY";
 
 pub fn run_eval(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -463,6 +473,43 @@ fn run_asr(args: &[String]) -> i32 {
 
 // --- corrector -------------------------------------------------------------
 
+/// The corrector settings `eval corrector` runs with: the defaults with no
+/// key in them, changed by the flags.
+///
+/// A provider named with `--provider` brings its own address and model, so
+/// the ones the defaults hold — which belong to the default provider — are
+/// dropped unless `--base-url` / `--model` give others. `eval_key` goes in
+/// only for a provider named on the command line that asks for one: the
+/// command line is what chooses the destination, so a key must not arrive
+/// with anything else.
+fn corrector_config(args: &[String], eval_key: &str) -> CorrectorConfig {
+    let mut cfg = CorrectorConfig::default();
+    cfg.api_key.clear();
+    cfg.api_key_profile.clear();
+    let provider = flag_value(args, "--provider");
+    if let Some(provider) = &provider {
+        cfg.provider = provider.clone();
+        cfg.base_url.clear();
+        cfg.model.clear();
+    }
+    if let Some(model) = flag_value(args, "--model") {
+        cfg.model = model;
+    }
+    if let Some(base_url) = flag_value(args, "--base-url") {
+        cfg.base_url = base_url;
+    }
+    let asks_for_key = provider.is_some_and(|provider| {
+        crate::provider_presets::llm_preset_by_id(&provider)
+            .is_none_or(|preset| preset.needs_api_key)
+    });
+    if asks_for_key && !eval_key.trim().is_empty() {
+        cfg.api_key = eval_key.to_string();
+        // Marked as the active profile's, which is what lets it be sent.
+        cfg.api_key_profile = cfg.active_profile_id.clone();
+    }
+    cfg
+}
+
 /// Run the text-only corrector cases through the dictation cleanup the app
 /// itself runs: same prompt builder, dictionary selection, request and
 /// output checks. No audio and no recognizer are involved.
@@ -506,18 +553,11 @@ fn run_corrector(args: &[String]) -> i32 {
         .filter(|count| *count > 0)
         .unwrap_or(1);
 
-    // A default config, not the user's: the eval never reads their settings
-    // or keychain. The default corrector reads its key from the environment.
-    let mut app = AppConfig::default();
-    if let Some(provider) = flag_value(args, "--provider") {
-        app.corrector.provider = provider;
-    }
-    if let Some(model) = flag_value(args, "--model") {
-        app.corrector.model = model;
-    }
-    if let Some(base_url) = flag_value(args, "--base-url") {
-        app.corrector.base_url = base_url;
-    }
+    // The defaults, not the user's settings or keychain.
+    let mut app = AppConfig {
+        corrector: corrector_config(args, &std::env::var(EVAL_KEY_ENV).unwrap_or_default()),
+        ..AppConfig::default()
+    };
     if let Some(level) = flag_value(args, "--cleanup") {
         match lumen_prompts::CleanupLevel::parse(&level) {
             Some(parsed) if parsed.uses_model() => {
@@ -530,17 +570,32 @@ fn run_corrector(args: &[String]) -> i32 {
             }
         }
     }
+    // Where the requests go is settled here, and reported, rather than left
+    // to every case to fail the same way.
+    let endpoint = match effective_base_url(&app.corrector) {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            eprintln!("eval corrector: {e}\n{USAGE}");
+            return 2;
+        }
+    };
     let level = lumen_prompts::effective_cleanup(&app.corrector_prompt_input(IntentSpec::Default));
     let mut report = CorrectorReport {
-        engine: format!("{}:{}", app.corrector.provider, app.corrector.model),
+        engine: format!(
+            "{}:{}",
+            app.corrector.provider,
+            effective_model(&app.corrector)
+        ),
+        endpoint,
         cleanup: level.as_str().to_string(),
         temperature: Some(level.temperature() as f64),
         cases: Vec::new(),
     };
     eprintln!(
-        "eval corrector: {} case(s) x{repeat} on {} (cleanup {}, temperature {})",
+        "eval corrector: {} case(s) x{repeat} on {} at {} (cleanup {}, temperature {})",
         cases.cases.len(),
         report.engine,
+        report.endpoint,
         report.cleanup,
         report.temperature.unwrap_or_default()
     );
@@ -602,6 +657,9 @@ fn run_corrector(args: &[String]) -> i32 {
                 input: case.input.clone(),
                 output,
                 model_applied: result.model_applied,
+                answer_refused: result
+                    .fallback_reason
+                    .is_some_and(|reason| reason.refused_output()),
                 fallback_reason: result
                     .fallback_reason
                     .map(|reason| reason.as_str().to_string()),
@@ -652,4 +710,52 @@ fn run_corrector(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn a_key_goes_only_to_the_provider_it_was_named_for() {
+        // Nothing named: the local defaults, and no key however the
+        // environment is set — the app's own key is never picked up.
+        let cfg = corrector_config(&flags(&[]), "sk-eval");
+        assert_eq!(cfg.provider, "ollama");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:11434/v1");
+        assert!(!cfg.has_api_key());
+
+        // A cloud provider gets the key, and its own address and model.
+        let cfg = corrector_config(&flags(&["--provider", "deepseek"]), "sk-eval");
+        assert_eq!(
+            effective_base_url(&cfg).unwrap(),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(effective_model(&cfg), "deepseek-chat");
+        assert_eq!(cfg.effective_api_key(), "sk-eval");
+
+        // Given an address and a model, those are used.
+        let cfg = corrector_config(
+            &flags(&[
+                "--provider",
+                "deepseek",
+                "--base-url",
+                "http://127.0.0.1:9/v1",
+                "--model",
+                "deepseek-v4-flash",
+            ]),
+            "sk-eval",
+        );
+        assert_eq!(cfg.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(cfg.model, "deepseek-v4-flash");
+
+        // No key offered is a run that will show its 401s, not a borrowed key.
+        assert!(!corrector_config(&flags(&["--provider", "deepseek"]), "").has_api_key());
+        // A local provider asks for no key and gets none.
+        assert!(!corrector_config(&flags(&["--provider", "ollama"]), "sk-eval").has_api_key());
+    }
 }
