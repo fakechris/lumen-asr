@@ -104,7 +104,7 @@ fn parse_chinese_numeral(run: &str) -> Option<u64> {
 /// Replace every Chinese numeral run (at most four numeral characters) with
 /// its Arabic form when it parses. Longer runs are left alone — likely an
 /// id or a list, not a number.
-fn replace_chinese_numerals(s: &str) -> String {
+pub(crate) fn replace_chinese_numerals(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;

@@ -1042,13 +1042,18 @@ fn translate_segments(
                 i + 1,
                 segments.len()
             );
-            let result = tauri::async_runtime::block_on(lumen_corrector::correct_or_fallback_with(
+            // Checked as a translation: its length and its characters are
+            // those of another language.
+            let result = tauri::async_runtime::block_on(lumen_corrector::correct_with_policy(
                 corrector.as_ref(),
                 src,
                 lumen_corrector::DictionaryContext::default(),
+                None,
                 system,
                 temperature,
-            ));
+                lumen_corrector::IntegrityPolicy::translation(CleanupLevel::Light),
+            ))
+            .result;
             if result.model_applied {
                 map.insert(lang.clone(), result.text.trim().to_string());
             } else {

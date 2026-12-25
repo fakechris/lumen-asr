@@ -173,6 +173,7 @@ export type PipelineIssueKind =
   | "absolute_silence"
   | "clipboard_failure"
   | "injection_failure"
+  | "output_warning"
   | "unknown";
 
 export type AsrRuntimeDiagnostics = {

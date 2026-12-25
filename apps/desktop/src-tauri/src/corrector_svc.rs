@@ -6,9 +6,9 @@ use crate::dictionary_budget::{
 };
 use lumen_core::CorrectorEngineId;
 use lumen_corrector::{
-    correct_or_fallback_with_context, preprocess_only, CorrectResult, Corrector,
-    CorrectorFallbackReason, DictionaryContext, NullCorrector, OpenAiCompatConfig,
-    OpenAiCompatCorrector,
+    correct_with_policy, preprocess_only, tidy_cjk_latin_spacing, CorrectOutcome, CorrectResult,
+    Corrector, CorrectorFallbackReason, DictionaryContext, IntegrityPolicy, NullCorrector,
+    OpenAiCompatConfig, OpenAiCompatCorrector,
 };
 use lumen_dictionary::DictionaryEntry;
 use lumen_prompts::{build_system_prompt_from, effective_cleanup, IntentSpec, PromptBuildInput};
@@ -202,7 +202,9 @@ pub async fn run_correct_with_intent(
     entries: &[DictionaryEntry],
     intent: IntentSpec,
 ) -> CorrectResult {
-    run_correct_with_intent_and_context(app, text, entries, intent, None).await
+    run_correct_with_intent_and_context(app, text, entries, intent, None)
+        .await
+        .result
 }
 
 pub async fn run_correct_with_intent_and_context(
@@ -211,9 +213,9 @@ pub async fn run_correct_with_intent_and_context(
     entries: &[DictionaryEntry],
     intent: IntentSpec,
     context_json: Option<&str>,
-) -> CorrectResult {
+) -> CorrectOutcome {
     let dict = dictionary_context(entries, text);
-    let input: PromptBuildInput = app.corrector_prompt_input(intent);
+    let input: PromptBuildInput = app.corrector_prompt_input(intent.clone());
     let level = effective_cleanup(&input);
 
     // No model: cleanup none (and not translate).
@@ -221,19 +223,27 @@ pub async fn run_correct_with_intent_and_context(
     if system.is_empty() || !app.corrector.enabled || app.corrector.provider == "none" {
         let mut r = preprocess_only(text, &dict);
         r.engine = CorrectorEngineId::None;
-        return r;
+        return r.into();
     }
 
+    // A translation lands in another language: the output checks that
+    // compare it with its input need to know that.
+    let policy = if matches!(intent, IntentSpec::Translate { .. }) {
+        IntegrityPolicy::translation(level)
+    } else {
+        IntegrityPolicy::cleanup(level)
+    };
     let temperature = level.temperature();
     match build_corrector(&app.corrector) {
         Ok(c) => {
-            correct_or_fallback_with_context(
+            correct_with_policy(
                 c.as_ref(),
                 text,
                 dict,
                 context_json.map(str::to_owned),
                 system,
                 temperature,
+                policy,
             )
             .await
         }
@@ -243,8 +253,11 @@ pub async fn run_correct_with_intent_and_context(
                 "corrector build failed, preprocess only"
             );
             let mut result = preprocess_only(text, &dict);
+            // Cleanup was asked for, so the fallback gets the spacing the
+            // model's answer would have had.
+            result.text = tidy_cjk_latin_spacing(&result.text);
             result.fallback_reason = Some(CorrectorFallbackReason::BuildFailed);
-            result
+            result.into()
         }
     }
 }

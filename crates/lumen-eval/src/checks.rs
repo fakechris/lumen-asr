@@ -30,6 +30,13 @@ pub enum CheckFailure {
         input_zh_share: f64,
         output_zh_share: f64,
     },
+    /// A number the case expects did not come out with the same digits.
+    NumberChanged { number: String },
+    /// A phrase had to appear verbatim, spaces included, and did not.
+    ExactMissing { phrase: String },
+    /// Chinese characters are glued to a Latin letter, a digit or a
+    /// percent sign with no space between them.
+    UnspacedCjkLatin { count: usize },
 }
 
 /// Guard outcome for diarization speaker counts. A collapse (many expected
@@ -83,7 +90,7 @@ fn zh_share(text: &str) -> f64 {
 /// as substrings; Latin needles match on word boundaries so "um" does not
 /// hit "Lumen". A phrase that canonicalizes to nothing can never count as
 /// present.
-fn normalized_contains(hyp_normalized: &str, phrase: &str) -> bool {
+pub(crate) fn normalized_contains(hyp_normalized: &str, phrase: &str) -> bool {
     let needle = normalize_keep_fillers(phrase);
     if needle.is_empty() {
         return false;
@@ -135,37 +142,52 @@ pub fn cleanup_checks(
         }
     }
 
-    // Invention: hypothesis tokens absent from both the spoken text and
-    // the expected cleanup. Numbers are exempt; more than one distinct
-    // invented token fails the clip. Scored on the filler-stripping
-    // normalization — content that survives there is what counts.
+    let invented = invented_tokens(raw_text, expected_clean, hypothesis);
+    if invented.len() > 1 {
+        failures.push(CheckFailure::InventedTokens { tokens: invented });
+    }
+    if let Some(drift) = language_drift(raw_text, hypothesis) {
+        failures.push(drift);
+    }
+
+    failures
+}
+
+/// Tokens of `hypothesis` that occur in neither the spoken text nor the
+/// expected cleanup — what the cleaner invented. Numbers are exempt; the
+/// caller reports more than one distinct invented token. Scored on the
+/// filler-stripping normalization: content that survives there is what
+/// counts.
+pub(crate) fn invented_tokens(
+    raw_text: &str,
+    expected_clean: &str,
+    hypothesis: &str,
+) -> Vec<String> {
     let allowed: std::collections::BTreeSet<String> =
         score_tokens(&normalize_for_scoring(raw_text))
             .into_iter()
             .chain(score_tokens(&normalize_for_scoring(expected_clean)))
             .collect();
-    let invented: Vec<String> = score_tokens(&normalize_for_scoring(hypothesis))
+    score_tokens(&normalize_for_scoring(hypothesis))
         .into_iter()
         .filter(|t| !allowed.contains(t) && !t.chars().all(|c| c.is_ascii_digit()))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .collect();
-    if invented.len() > 1 {
-        failures.push(CheckFailure::InventedTokens { tokens: invented });
-    }
+        .collect()
+}
 
-    // Language drift: the zh share of the hypothesis versus the spoken
-    // text. Only meaningful when the input has any letters at all.
+/// The Chinese-character share of `hypothesis` moved more than 30 points
+/// away from the spoken text's. Only meaningful when the input has any
+/// letters at all.
+pub(crate) fn language_drift(raw_text: &str, hypothesis: &str) -> Option<CheckFailure> {
     let input_share = zh_share(raw_text);
     let output_share = zh_share(hypothesis);
-    if (input_share - output_share).abs() > 0.30 && input_share > 0.05 {
-        failures.push(CheckFailure::LanguageDrift {
+    ((input_share - output_share).abs() > 0.30 && input_share > 0.05).then(|| {
+        CheckFailure::LanguageDrift {
             input_zh_share: (input_share * 100.0).round() / 100.0,
             output_zh_share: (output_share * 100.0).round() / 100.0,
-        });
-    }
-
-    failures
+        }
+    })
 }
 
 /// Dictionary term hits: how many of the clip's terms appear exactly

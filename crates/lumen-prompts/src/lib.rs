@@ -1,6 +1,7 @@
 //! Corrector prompts for voice-input text organization.
 //!
-//! Layers: immutable red-line base + cleanup + style + polish + custom + intent.
+//! Layers: immutable red-line base + cleanup + fidelity + style + polish +
+//! custom + intent.
 
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +253,7 @@ fn cleanup_clause(level: CleanupLevel) -> &'static str {
 # 整理强度：轻
 - 修正识别错误、同音字、错别字和基本标点
 - 去掉不承载语义的口头禅（嗯、啊、那个、就是）
+- 去掉明确的口误重说：当场改口时只留最后确认的版本（“周三，不对，周四”只留“周四”）；“不是 A，是 B”这类对比和否定不算改口，照原样保留
 - 保持原句结构与用词，不改写语气，不压缩信息
 - 不合并用户本意分开的句子
 "#
@@ -260,7 +262,7 @@ fn cleanup_clause(level: CleanupLevel) -> &'static str {
             r#"
 # 整理强度：中（默认）
 - 修正识别错误、同音字、错别字和标点
-- 去掉填充词与明显口误重说
+- 去掉填充词与明显口误重说；改口时只留最后确认的版本，“不是 A，是 B”这类对比和否定不算口误，保留
 - 在不增删事实的前提下理顺语序，合并明显的半截重复
 - 可轻度删减冗余，使句子清晰可读
 - 保持原意与关键措辞，不做文学化扩写
@@ -277,6 +279,19 @@ fn cleanup_clause(level: CleanupLevel) -> &'static str {
 "#
         }
     }
+}
+
+/// What every cleanup level keeps, whichever model or strength is at work:
+/// the language that was spoken, the numbers as said, and a space between
+/// Chinese and Latin text. A translation gets the number rule with its own
+/// clause; its language is the target.
+fn fidelity_clause() -> &'static str {
+    r#"
+# 保真
+- 用说话时的语言输出：说中文就写中文，说英文就写英文，中英混说就保持混说；不翻译，也不统一成一种语言。
+- 数字、日期、版本号和单位照原值写，不改数值、位数和精度；时间按原说法写，“下午两点半”不换成 14:30。
+- 中文与英文、数字之间留一个半角空格，例如“这个 PR”“第 3 章”。
+"#
 }
 
 fn style_clause(style: Style, casing: Casing, punct: PunctPolicy) -> String {
@@ -395,7 +410,7 @@ fn intent_clause(intent: &IntentSpec, cleanup: CleanupLevel) -> String {
             };
             let style_line = translate_style_clause(style);
             format!(
-                "\n# 本轮意图：翻译\n- {pre}将结果翻译为「{lang}」\n- 专有名词、代码标识符可保留原文\n{style_line}- 仍禁止回答问题或添加原文没有的内容\n- 只输出目标语言最终文本\n"
+                "\n# 本轮意图：翻译\n- {pre}将结果翻译为「{lang}」\n- 专有名词、代码标识符可保留原文\n- 数字、日期和单位照原值翻译，不换算、不取整\n{style_line}- 仍禁止回答问题或添加原文没有的内容\n- 只输出目标语言最终文本\n"
             )
         }
     }
@@ -431,6 +446,11 @@ pub fn build_system_prompt_from(input: &PromptBuildInput) -> String {
     let mut s = String::new();
     s.push_str(CORRECTOR_BASE_ZH);
     s.push_str(cleanup_clause(cleanup));
+    // A translation's language is its target; the keep-language rule would
+    // only contradict it.
+    if !matches!(input.intent, IntentSpec::Translate { .. }) {
+        s.push_str(fidelity_clause());
+    }
     s.push_str(&style_clause(input.style, input.casing, input.punctuation));
     s.push_str(&polish_clause(&input.polish));
     s.push_str(&custom_clause(&input.custom));
@@ -1180,6 +1200,40 @@ mod tests {
             ..Default::default()
         });
         assert!(p.contains("用户补充说明"));
-        assert!(p.chars().count() < CORRECTOR_BASE_ZH.chars().count() + 800);
+        // The instruction is capped at 500 characters whatever was written.
+        assert!(p.contains(&"x".repeat(500)));
+        assert!(!p.contains(&"x".repeat(501)));
+    }
+
+    #[test]
+    fn every_cleanup_level_keeps_language_numbers_and_spacing() {
+        for level in [
+            CleanupLevel::Light,
+            CleanupLevel::Medium,
+            CleanupLevel::Strong,
+        ] {
+            let p = build_system_prompt_from(&PromptBuildInput {
+                cleanup: level,
+                ..Default::default()
+            });
+            assert!(p.contains("用说话时的语言输出"), "{level:?}");
+            assert!(p.contains("不改数值、位数和精度"), "{level:?}");
+            assert!(p.contains("半角空格"), "{level:?}");
+        }
+        // A translation's language is its target: the keep-language rule
+        // would contradict it, the number rule still applies.
+        let translate = translate_prompt("en", None);
+        assert!(!translate.contains("用说话时的语言输出"));
+        assert!(translate.contains("照原值翻译"));
+    }
+
+    #[test]
+    fn light_and_medium_say_what_a_self_correction_is() {
+        let light = build_system_prompt(CleanupLevel::Light);
+        assert!(light.contains("只留最后确认的版本"));
+        assert!(light.contains("不算改口"));
+        let medium = build_system_prompt(CleanupLevel::Medium);
+        assert!(medium.contains("只留最后确认的版本"));
+        assert!(medium.contains("不算口误"));
     }
 }

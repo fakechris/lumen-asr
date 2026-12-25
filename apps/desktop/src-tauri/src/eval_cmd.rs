@@ -7,6 +7,10 @@
 //! - `eval asr` — transcribe the clips with a local engine, print a JSON
 //!   report, and gate it against `crates/lumen-eval/data/baselines.json`
 //!   (or `--baseline <file>`); exit code 1 on a gated breach;
+//! - `eval corrector` — run the text-only corrector cases through the
+//!   dictation cleanup exactly as the app builds it (prompt, dictionary,
+//!   post-processing) and report which expectations hold. Report-only
+//!   until baselines exist; exit code 1 when no case got a model answer;
 //! - `eval selftest` — validate the corpus/baselines and prove the gate
 //!   catches an injected cleanup regression and a diarization speaker
 //!   collapse (no audio, no models — what CI runs).
@@ -17,27 +21,40 @@
 //! lumen-asr-desktop eval asr --engine qwen --clips-dir eval-clips \
 //!   --record-baseline baselines.local.json   # first run
 //! lumen-asr-desktop eval asr --engine qwen --clips-dir eval-clips  # gate
+//! lumen-asr-desktop eval corrector                           # cleanup only
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use lumen_dictionary::DictionaryEntry;
 use lumen_eval::corpus::EvalSet;
+use lumen_eval::corrector::{
+    corrector_checks, CorrectorCaseOutcome, CorrectorCases, CorrectorReport,
+};
 use lumen_eval::report::{compare_with_baselines, Baselines, EvalReport, Hypothesis};
 use lumen_eval::{Corpus, BASELINES_JSON};
+use lumen_prompts::IntentSpec;
 
+use crate::config::AppConfig;
+use crate::corrector_svc::run_correct_with_intent_and_context;
 use crate::headless::{build_engine, EngineChoice};
 
-const USAGE: &str = "eval <synth|asr|selftest> [options]
-  synth  --out-dir <dir> [--voice-zh <name>] [--voice-en <name>]
-  asr    --engine <sensevoice|qwen|whisper|mlx-whisper> [--clips-dir <dir>]
-         [--set <name>]... [--lang <hint>] [--baseline <file>]
-         [--out <report.json>] [--record-baseline <file>]
+const USAGE: &str = "eval <synth|asr|corrector|selftest> [options]
+  synth      --out-dir <dir> [--voice-zh <name>] [--voice-en <name>]
+  asr        --engine <sensevoice|qwen|whisper|mlx-whisper> [--clips-dir <dir>]
+             [--set <name>]... [--lang <hint>] [--baseline <file>]
+             [--out <report.json>] [--record-baseline <file>]
+  corrector  [--provider <id>] [--model <id>] [--base-url <url>]
+             [--cleanup <light|medium|strong>] [--cases <file>]
+             [--set <name>]... [--case <id>]... [--repeat <n>] [--out <report.json>]
   selftest";
 
 pub fn run_eval(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("synth") => run_synth(&args[1..]),
         Some("asr") => run_asr(&args[1..]),
+        Some("corrector") => run_corrector(&args[1..]),
         Some("selftest") => run_selftest(),
         _ => {
             eprintln!("eval: expected a subcommand\n{USAGE}");
@@ -442,4 +459,197 @@ fn run_asr(args: &[String]) -> i32 {
         }
         1
     }
+}
+
+// --- corrector -------------------------------------------------------------
+
+/// Run the text-only corrector cases through the dictation cleanup the app
+/// itself runs: same prompt builder, dictionary selection, request and
+/// output checks. No audio and no recognizer are involved.
+fn run_corrector(args: &[String]) -> i32 {
+    let loaded = match flag_value(args, "--cases") {
+        Some(path) => CorrectorCases::from_file(Path::new(&path)),
+        None => CorrectorCases::embedded(),
+    };
+    let mut cases = match loaded {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("eval corrector: {e}");
+            return 2;
+        }
+    };
+    let sets = flag_set_values(args, "--set");
+    let only = flag_set_values(args, "--case");
+    for name in &sets {
+        if !cases.cases.iter().any(|case| &case.set == name) {
+            eprintln!("eval corrector: no case in set `{name}`\n{USAGE}");
+            return 2;
+        }
+    }
+    for id in &only {
+        if cases.case(id).is_none() {
+            eprintln!("eval corrector: no case `{id}`\n{USAGE}");
+            return 2;
+        }
+    }
+    if !only.is_empty() {
+        cases.cases.retain(|case| only.contains(&case.id));
+    } else if !sets.is_empty() {
+        cases.cases.retain(|case| sets.contains(&case.set));
+    }
+    if cases.cases.is_empty() {
+        eprintln!("eval corrector: no cases selected");
+        return 2;
+    }
+    let repeat: usize = flag_value(args, "--repeat")
+        .and_then(|value| value.parse().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(1);
+
+    // A default config, not the user's: the eval never reads their settings
+    // or keychain. The default corrector reads its key from the environment.
+    let mut app = AppConfig::default();
+    if let Some(provider) = flag_value(args, "--provider") {
+        app.corrector.provider = provider;
+    }
+    if let Some(model) = flag_value(args, "--model") {
+        app.corrector.model = model;
+    }
+    if let Some(base_url) = flag_value(args, "--base-url") {
+        app.corrector.base_url = base_url;
+    }
+    if let Some(level) = flag_value(args, "--cleanup") {
+        match lumen_prompts::CleanupLevel::parse(&level) {
+            Some(parsed) if parsed.uses_model() => {
+                app.output.cleanup = level.clone();
+                app.output.qwen_cleanup = level;
+            }
+            _ => {
+                eprintln!("eval corrector: cleanup must be light, medium or strong\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let level = lumen_prompts::effective_cleanup(&app.corrector_prompt_input(IntentSpec::Default));
+    let mut report = CorrectorReport {
+        engine: format!("{}:{}", app.corrector.provider, app.corrector.model),
+        cleanup: level.as_str().to_string(),
+        temperature: Some(level.temperature() as f64),
+        cases: Vec::new(),
+    };
+    eprintln!(
+        "eval corrector: {} case(s) x{repeat} on {} (cleanup {}, temperature {})",
+        cases.cases.len(),
+        report.engine,
+        report.cleanup,
+        report.temperature.unwrap_or_default()
+    );
+
+    for case in &cases.cases {
+        let intent = match &case.translate {
+            Some(target) => IntentSpec::Translate {
+                target_language: target.clone(),
+                style: None,
+            },
+            None => IntentSpec::Default,
+        };
+        let entries: Vec<DictionaryEntry> = case
+            .terms
+            .iter()
+            .map(|term| DictionaryEntry::term(term.clone()))
+            .chain(
+                case.replacements
+                    .iter()
+                    .map(|(from, to)| DictionaryEntry::replacement(from.clone(), to.clone())),
+            )
+            .collect();
+        for _ in 0..repeat {
+            let started = Instant::now();
+            let outcome = tauri::async_runtime::block_on(run_correct_with_intent_and_context(
+                &app,
+                &case.input,
+                &entries,
+                intent.clone(),
+                None,
+            ));
+            let result = outcome.result;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let output = result.text.trim().to_string();
+            let failures = corrector_checks(case, &output);
+            let status = if result.model_applied && failures.is_empty() {
+                "ok"
+            } else {
+                "FAIL"
+            };
+            let fallback = result
+                .fallback_reason
+                .as_ref()
+                .map(|reason| format!(" [fallback: {}]", reason.as_str()))
+                .unwrap_or_default();
+            let warned = outcome
+                .warnings
+                .iter()
+                .map(|warning| format!(" [warning: {}]", warning.as_str()))
+                .collect::<Vec<_>>()
+                .join("");
+            eprintln!(
+                "  {status:<4} {} ({elapsed_ms:.0} ms){fallback}{warned}",
+                case.id
+            );
+            report.cases.push(CorrectorCaseOutcome {
+                id: case.id.clone(),
+                set: case.set.clone(),
+                input: case.input.clone(),
+                output,
+                model_applied: result.model_applied,
+                fallback_reason: result
+                    .fallback_reason
+                    .map(|reason| reason.as_str().to_string()),
+                warnings: outcome
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.as_str().to_string())
+                    .collect(),
+                elapsed_ms,
+                failures,
+            });
+        }
+    }
+
+    let sets = report.per_set();
+    for set in &sets {
+        eprintln!(
+            "  {:<12} {}/{} passed, {} fallback",
+            set.set, set.passed, set.total, set.fallbacks
+        );
+    }
+    let mut timings: Vec<f64> = report
+        .cases
+        .iter()
+        .filter(|case| case.model_applied)
+        .map(|case| case.elapsed_ms)
+        .collect();
+    timings.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median_ms = timings.get(timings.len() / 2).copied().unwrap_or(0.0);
+    eprintln!(
+        "eval corrector: {}/{} passed, {} fallback(s), median {median_ms:.0} ms",
+        report.passed(),
+        report.cases.len(),
+        report.fallbacks()
+    );
+
+    let payload = serde_json::json!({ "report": report, "sets": sets });
+    let json = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    if let Some(out) = flag_value(args, "--out") {
+        if let Err(e) = std::fs::write(&out, &json) {
+            eprintln!("eval corrector: cannot write {out}: {e}");
+            return 2;
+        }
+    }
+    println!("{json}");
+    if report.model_unreachable() {
+        eprintln!("eval corrector: no case got a model answer — is the corrector running?");
+        return 1;
+    }
+    0
 }
