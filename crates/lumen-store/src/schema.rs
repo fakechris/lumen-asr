@@ -689,6 +689,12 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     )?;
     let transaction = conn.unchecked_transaction()?;
     transaction.execute_batch(MEETING_SEARCH_SCHEMA_V20)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meeting_events(
+            meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+            occurrence TEXT NOT NULL UNIQUE, recurrence TEXT
+        );",
+    )?;
     if !has_v20 {
         transaction.execute_batch(MEETING_SEARCH_BACKFILL_V20)?;
     }

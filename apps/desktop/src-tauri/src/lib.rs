@@ -832,6 +832,7 @@ pub fn run() {
             hotkey::resume_hotkeys,
             hotkey::start_fn_capture,
             hotkey::stop_fn_capture,
+            meeting_cmd::meeting_brief,
             meeting_cmd::start_meeting_recording,
             meeting_cmd::stop_meeting_recording,
             meeting_cmd::pause_meeting_recording,

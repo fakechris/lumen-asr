@@ -75,6 +75,36 @@ fn insert_enroll_conflict_on(
 impl Store {
     // ----- meetings ---------------------------------------------------------
 
+    pub fn link_occurrence(&self, id: Uuid, key: &str, series: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meeting_events(meeting_id,occurrence,recurrence) VALUES(?1,?2,?3)
+            ON CONFLICT(meeting_id) DO NOTHING",
+            params![id.to_string(), key, series],
+        )?;
+        Ok(())
+    }
+
+    pub fn event_history(
+        &self,
+        key: &str,
+        series: Option<&str>,
+    ) -> Result<(Option<String>, Vec<String>)> {
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT meeting_id FROM meeting_events WHERE occurrence=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut statement=self.conn.prepare("SELECT m.id FROM meeting_events e JOIN meetings m ON m.id=e.meeting_id
+            WHERE e.occurrence<>?1 AND e.recurrence=?2 AND m.status='ready' ORDER BY m.created_at DESC LIMIT 5")?;
+        let previous = statement
+            .query_map(params![key, series], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((existing, previous))
+    }
+
     /// Insert a new meeting row.
     pub fn create_meeting(&self, meeting: &Meeting) -> Result<()> {
         self.conn.execute(
@@ -1151,6 +1181,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn event_instances_are_distinct_and_deleted_history_disappears() {
+        let (_dir, s) = open_store();
+        let mut m = Meeting::new();
+        m.status = MeetingStatus::Ready;
+        s.create_meeting(&m).unwrap();
+        s.link_occurrence(m.id, "first", Some("team")).unwrap();
+        assert_eq!(
+            s.event_history("first", Some("team")).unwrap(),
+            (Some(m.id.to_string()), vec![])
+        );
+        assert_eq!(
+            s.event_history("next", Some("team")).unwrap().1,
+            vec![m.id.to_string()]
+        );
+        for other in [None, Some("other")] {
+            assert!(s.event_history("next", other).unwrap().1.is_empty());
+        }
+        s.delete_meeting(m.id).unwrap();
+        assert!(s.event_history("next", Some("team")).unwrap().1.is_empty());
     }
 
     #[test]

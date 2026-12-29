@@ -10,6 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { MeetingBrief } from "./MeetingBrief";
 import { api } from "./api";
 import {
   useMeetingModels,
@@ -449,11 +450,11 @@ function MeetingLibrary({
         }
       : null);
 
-  const startMeeting = useCallback(async () => {
+  const startMeeting = useCallback(async (event?: {key:string;title:string}) => {
     setStarting(true);
     onError(null);
     try {
-      const id = await api.startMeetingRecording(titleDraft.trim() || undefined);
+      const id = await api.startMeetingRecording(event?.title || titleDraft.trim() || undefined, event?.key);
       setActive({ id, startedAtMs: Date.now() });
       setTitleDraft("");
       await refresh(query);
@@ -761,6 +762,9 @@ function MeetingLibrary({
             </form>
           )}
         </div>
+        {!recording && /Mac/.test(navigator.platform) && (
+          <MeetingBrief meetings={meetings} onOpen={onOpen} start={startMeeting} disabled={starting || importing} />
+        )}
         <MeetingModelSetup models={models} />
         {askMode ? (
           <MeetingAsk

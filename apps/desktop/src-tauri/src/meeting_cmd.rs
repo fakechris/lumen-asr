@@ -874,6 +874,36 @@ fn spawn_max_duration_watchdog(
     }
 }
 
+#[tauri::command]
+pub async fn meeting_brief(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    if !state
+        .config
+        .lock()
+        .map_err(|_| "配置不可用")?
+        .meeting
+        .calendar_link
+    {
+        return Err("未开启日历关联，可以手动开始会议".into());
+    }
+    let event = tauri::async_runtime::spawn_blocking(|| {
+        lumen_platform_macos::calendar_current_or_upcoming_event(60)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or("没有可读取的当前或一小时内日程，可以手动开始会议")?;
+    let key = event
+        .occurrence
+        .as_deref()
+        .ok_or("日程没有稳定标识，请手动开始")?;
+    let (existing, history) = with_store(&state, |s| {
+        s.event_history(key, event.recurrence.as_deref())
+            .map_err(|e| e.to_string())
+    })?;
+    Ok(
+        serde_json::json!({"title":event.title,"start":event.start_epoch_seconds,"key":key,"existing":existing,"history":history}),
+    )
+}
+
 /// Start a new meeting recording. Creates the meeting row (`Recording`), begins
 /// the continuous recorder writing to `<data_dir>/meetings/<id>.<ext>` (Opus by
 /// default, WAV when configured), and
@@ -883,8 +913,27 @@ pub fn start_meeting_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     title: Option<String>,
+    occurrence: Option<String>,
 ) -> Result<String, String> {
-    start_meeting_recording_with_targets(app, state, title, None)
+    let selected = if let Some(key) = occurrence {
+        if !state
+            .config
+            .lock()
+            .map_err(|_| "配置不可用")?
+            .meeting
+            .calendar_link
+        {
+            return Err("日历关联已关闭".into());
+        }
+        Some(
+            lumen_platform_macos::calendar_current_or_upcoming_event(60)
+                .filter(|e| e.occurrence.as_ref() == Some(&key))
+                .ok_or("日程已变化，请刷新")?,
+        )
+    } else {
+        None
+    };
+    start_meeting_recording_with_targets(app, state, title, None, selected)
 }
 
 /// Internal start path used by the detection flow after the backend has
@@ -896,6 +945,7 @@ fn start_meeting_recording_with_targets(
     state: State<'_, AppState>,
     title: Option<String>,
     system_audio_bundle_ids: Option<Vec<String>>,
+    selected: Option<lumen_platform_macos::CalendarEventInfo>,
 ) -> Result<String, String> {
     // Hold this guard through the whole start. The matching stop command uses
     // the same guard, so no stop/start pair can overlap while operating on the
@@ -906,6 +956,18 @@ fn start_meeting_recording_with_targets(
         .map_err(|_| "meeting recording owner lock poisoned".to_string())?;
     recording_owner.ensure_startable()?;
 
+    if let Some(event) = selected.as_ref() {
+        if let Some(key) = event.occurrence.as_deref() {
+            if let Some(existing) = with_store(&state, |s| {
+                s.event_history(key, event.recurrence.as_deref())
+                    .map_err(|e| e.to_string())
+            })?
+            .0
+            {
+                return Err(format!("日程已有会议 {existing}，请刷新简报"));
+            }
+        }
+    }
     // 1. Arbiter gate (rejects if a dictation capture or meeting is active).
     let action = state.capture.begin_meeting().map_err(|e| e.to_string())?;
 
@@ -1200,7 +1262,7 @@ fn start_meeting_recording_with_targets(
         .map(|cfg| (cfg.meeting.calendar_link, cfg.meeting.calendar_end_reminder))
         .unwrap_or((true, true));
     if calendar_link_enabled {
-        spawn_calendar_link(app.clone(), meeting_id, calendar_end_reminder);
+        spawn_calendar_link(app.clone(), meeting_id, calendar_end_reminder, selected);
     }
 
     // Hold an activity that prevents idle system sleep and App Nap for the
@@ -1317,15 +1379,20 @@ fn merge_attendees_into_notes(existing: &str, attendees: &[String]) -> Option<St
 /// lock), exactly like the processing pipeline: the start path has already
 /// returned, and every failure here is log-and-drop — the recording itself
 /// is untouched. On non-macOS there is no calendar bridge, so this is a no-op.
-fn spawn_calendar_link(app: AppHandle, meeting_id: Uuid, end_reminder: bool) {
+fn spawn_calendar_link(
+    app: AppHandle,
+    meeting_id: Uuid,
+    end_reminder: bool,
+    selected: Option<lumen_platform_macos::CalendarEventInfo>,
+) {
     #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
         // May block on the (first-use) permission prompt and the EventKit
         // fetch — harmless on this background thread. Denied permission or
         // no matching event → None, and the meeting stays as started.
-        let Some(event) =
+        let Some(event) = selected.or_else(|| {
             lumen_platform_macos::calendar_current_or_upcoming_event(CALENDAR_LOOKAHEAD_MINUTES)
-        else {
+        }) else {
             return;
         };
         let store = match Store::open(default_db_path()) {
@@ -1335,6 +1402,12 @@ fn spawn_calendar_link(app: AppHandle, meeting_id: Uuid, end_reminder: bool) {
                 return;
             }
         };
+        if let Some(key) = event.occurrence.as_deref() {
+            if let Err(error) = store.link_occurrence(meeting_id, key, event.recurrence.as_deref())
+            {
+                tracing::warn!(%error,"could not associate calendar occurrence");
+            }
+        }
         if let Err(e) = apply_calendar_event(&store, meeting_id, &event) {
             tracing::warn!(meeting_id = %meeting_id, error = %e, "calendar link: could not apply event");
         }
@@ -1352,7 +1425,7 @@ fn spawn_calendar_link(app: AppHandle, meeting_id: Uuid, end_reminder: bool) {
     });
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, meeting_id, end_reminder);
+        let _ = (app, meeting_id, end_reminder, selected);
     }
 }
 
@@ -1842,6 +1915,7 @@ pub fn accept_meeting_detection(
         state.clone(),
         None,
         Some(system_targets),
+        None,
     ) {
         Ok(id) => {
             // Remember which meeting this detection started so the
