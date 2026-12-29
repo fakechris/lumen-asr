@@ -523,8 +523,8 @@ export const api = {
 
   /** Start a new meeting recording; resolves with the new meeting id. Suspends
    * the dictation hotkey for the duration (M3 mode arbiter). */
-  startMeetingRecording: (title?: string) =>
-    invoke<string>("start_meeting_recording", { title: title ?? null }),
+  startMeetingRecording: (title?: string, occurrence?: string) =>
+    invoke<string>("start_meeting_recording", { title: title ?? null, occurrence: occurrence ?? null }),
 
   /** Stop the active meeting recording; the meeting then advances
    * `processing → … → ready`/`failed` in the background (poll the list/detail). */
@@ -547,6 +547,8 @@ export const api = {
   resumeMeetingRecording: () => invoke<void>("resume_meeting_recording"),
 
   /** List meetings newest first, optionally filtered by status token / title query. */
+  recordingParts: (meetingId: string) => invoke<Meeting[]>("recording_parts", { meetingId }),
+  continueMeeting: (meetingId: string) => invoke<string>("continue_meeting", { meetingId }),
   listMeetings: (opts?: {
     status?: MeetingStatus;
     query?: string;

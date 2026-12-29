@@ -25,6 +25,11 @@ use lumen_platform_macos::{
 /// One live tap→WAV session for the active meeting recording.
 struct Session {
     capture: SystemAudioCapture,
+    pulse: crate::meeting_input::Pulse,
+    target: SystemAudioTarget,
+    sink: SystemAudioSink,
+    slot: Arc<Mutex<Option<SystemTrackSender>>>,
+    rate: u32,
     track: SystemTrackRecorder,
 }
 
@@ -74,6 +79,8 @@ impl MeetingSystemAudio {
         }
 
         let slot: Arc<Mutex<Option<SystemTrackSender>>> = Arc::new(Mutex::new(None));
+        let pulse = crate::meeting_input::Pulse::default();
+        let heartbeat = pulse.clone();
         let sink_slot = Arc::clone(&slot);
         let sink: SystemAudioSink = Arc::new(move |samples: &[f32]| {
             if let Ok(sender) = sink_slot.lock() {
@@ -82,8 +89,9 @@ impl MeetingSystemAudio {
                     // while paused/finalized, which also gates the live copy —
                     // the preview never hears audio the file did not keep.
                     if sender.push(samples) {
+                        heartbeat.beat();
                         if let Some(live) = live.as_ref() {
-                            live.push(samples);
+                            heartbeat.preview(live.push(samples));
                         }
                     }
                 }
@@ -137,6 +145,7 @@ impl MeetingSystemAudio {
                 return None;
             }
         };
+        track.sender().push(&[0.0]);
         if let Ok(mut sender) = slot.lock() {
             *sender = Some(track.sender());
         }
@@ -147,8 +156,48 @@ impl MeetingSystemAudio {
             targets = ?target.bundle_ids(),
             "system audio track recording started"
         );
-        *guard = Some(Session { capture, track });
+        *guard = Some(Session {
+            capture,
+            track,
+            pulse,
+            target,
+            sink,
+            slot,
+            rate: sample_rate,
+        });
         Some(sample_rate)
+    }
+
+    pub fn preview_lost(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|s| s.pulse.preview_lost()))
+    }
+    pub fn stalled(&self) -> Option<bool> {
+        Some(self.inner.lock().ok()?.as_ref()?.pulse.stalled())
+    }
+
+    pub fn retry(&self) -> Result<(), String> {
+        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+        let session = guard.as_mut().ok_or("未开启系统音频")?;
+        if !session.pulse.stalled() {
+            return Ok(());
+        }
+        session.capture.stop();
+        *session.slot.lock().map_err(|e| e.to_string())? = None;
+        session.capture = SystemAudioCapture::new();
+        let rate = session
+            .capture
+            .start(&session.target, session.sink.clone())
+            .map_err(|e| e.to_string())?;
+        if rate != session.rate {
+            session.capture.stop();
+            return Err(format!("请恢复系统音频采样率 {} Hz 后重试", session.rate));
+        }
+        session.pulse.beat();
+        *session.slot.lock().map_err(|e| e.to_string())? = Some(session.track.sender());
+        Ok(())
     }
 
     /// Pause/resume the system track in lockstep with the mic recorder, so
@@ -156,7 +205,15 @@ impl MeetingSystemAudio {
     pub fn set_paused(&self, paused: bool) {
         if let Ok(guard) = self.inner.lock() {
             if let Some(session) = guard.as_ref() {
+                if paused {
+                    session.pulse.flush(&session.track);
+                } else {
+                    session.pulse.beat();
+                }
                 session.track.set_paused(paused);
+                if !paused {
+                    session.track.sender().push(&[0.0]);
+                }
             }
         }
     }
@@ -183,9 +240,15 @@ impl MeetingSystemAudio {
                 return None;
             }
         };
-        let Session { mut capture, track } = session;
+        let Session {
+            mut capture,
+            track,
+            pulse,
+            ..
+        } = session;
         // Stop the tap first so no callback races the writer finalize.
         capture.stop();
+        pulse.flush(&track);
         match track.finalize() {
             Ok(summary) => {
                 tracing::info!(

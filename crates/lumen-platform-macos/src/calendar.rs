@@ -44,6 +44,8 @@ const ACCESS_WAIT: Duration = Duration::from_secs(2);
 /// A calendar event matched at recording start.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalendarEventInfo {
+    pub occurrence: Option<String>,
+    pub recurrence: Option<String>,
     /// Event title (non-empty; empty-titled events are never selected).
     pub title: String,
     /// Event start, seconds since the Unix epoch.
@@ -361,7 +363,34 @@ mod imp {
             .as_secs_f64();
         let selected = select_event_in_window(now, lookahead_minutes, &candidates)?;
         let (event, title, start, end) = &fetched[selected];
+        // EKEvent's original occurrence date survives a moved occurrence.
+        // Scope external identifiers by calendar to separate shared copies.
+        let detached: bool = unsafe { msg_send![&**event, isDetached] };
+        let repeating: bool = unsafe { msg_send![&**event, hasRecurrenceRules] };
+        let occurrence_date = epoch_seconds(unsafe { msg_send![&**event, occurrenceDate] });
+        let identity = (|| {
+            let calendar: Option<Retained<AnyObject>> = unsafe { msg_send![&**event, calendar] };
+            let calendar = calendar?;
+            let scope: Option<Retained<NSString>> =
+                unsafe { msg_send![&*calendar, calendarIdentifier] };
+            let external: Option<Retained<NSString>> =
+                unsafe { msg_send![&**event, calendarItemExternalIdentifier] };
+            let scope = scope?.to_string();
+            let external = external?.to_string();
+            (!scope.is_empty() && !external.is_empty())
+                .then(|| format!("{}:{scope}{external}", scope.len()))
+        })();
+        let recurrence = identity.clone().filter(|_| repeating || detached);
+        let occurrence = identity.map(|key| {
+            if recurrence.is_some() {
+                format!("r:{}:{key}", occurrence_date.unwrap_or(*start) as i64)
+            } else {
+                format!("s:{key}")
+            }
+        });
         Some(CalendarEventInfo {
+            occurrence,
+            recurrence,
             title: title.clone(),
             start_epoch_seconds: *start,
             end_epoch_seconds: *end,

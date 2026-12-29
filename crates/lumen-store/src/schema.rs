@@ -32,7 +32,7 @@ pub(crate) const DEFAULT_EDIT_ATTRIBUTION_JSON: &str = r#"{"schema_version":1,"a
 /// meeting titles, notes, transcript segments and final minutes, kept in sync
 /// by triggers and backfilled once for existing meetings.
 #[cfg(test)]
-pub(crate) const SCHEMA_VERSION: i64 = 20;
+pub(crate) const SCHEMA_VERSION: i64 = 21;
 
 pub(crate) const HISTORY_TEXT_WHITESPACE: &str =
     "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}";
@@ -688,7 +688,28 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     let transaction = conn.unchecked_transaction()?;
+    transaction.execute_batch("CREATE TABLE IF NOT EXISTS meeting_parts(
+        part TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+        root TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, UNIQUE(root,position), CHECK(root<>part)
+    )")?;
     transaction.execute_batch(MEETING_SEARCH_SCHEMA_V20)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meeting_events(
+            meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+            occurrence TEXT NOT NULL UNIQUE, recurrence TEXT
+        );",
+    )?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meeting_styles (
+           meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+           series TEXT, selected TEXT, resolved TEXT
+         );
+         CREATE TABLE IF NOT EXISTS series_styles (
+           series TEXT PRIMARY KEY, template TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO schema_migrations(version) VALUES(21);",
+    )?;
     if !has_v20 {
         transaction.execute_batch(MEETING_SEARCH_BACKFILL_V20)?;
     }

@@ -24,7 +24,7 @@ use std::path::Path;
 pub const DEFAULT_TEMPLATE_NAME: &str = "default";
 
 /// A minutes template: frontmatter metadata plus the Markdown instruction body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MinutesTemplate {
     /// Selection key (frontmatter `name`). Matched case-insensitively.
     pub name: String,
