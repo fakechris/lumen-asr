@@ -197,6 +197,26 @@ impl Store {
             "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND model IS NOT 'user-edited'",
             params![&id],
         )?;
+        // Manual text survives trimming, but its old audio offsets are invalid.
+        let manual:Option<(String,String)>=transaction.query_row(
+            "SELECT id,content FROM meeting_summaries WHERE meeting_id=?1 AND model='user-edited'",
+            [&id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((row, content)) = manual {
+            let mut doc: serde_json::Value = serde_json::from_str(&content)?;
+            for key in ["decisions", "action_items", "discussion", "open_questions"] {
+                if let Some(items) = doc.get_mut(key).and_then(|v| v.as_array_mut()) {
+                    for entry in items {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.remove("source");
+                        }
+                    }
+                }
+            }
+            transaction.execute(
+                "UPDATE meeting_summaries SET content=?2 WHERE id=?1",
+                params![row, doc.to_string()],
+            )?;
+        }
         transaction.execute(
             "DELETE FROM live_annotations WHERE meeting_id=?1",
             params![&id],

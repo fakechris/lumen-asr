@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { MeetingDetail, Minutes } from "./types";
 import { pickMinutesRow } from "./meetingDraft";
 
@@ -23,23 +23,27 @@ function decode(notes: string, content?: string | null): Draft {
 }
 
 function display(doc: Minutes) {
+  const at = (item: {source?: {start:number;end:number}|null}) =>
+    item.source ? " (" + item.source.start + "–" + item.source.end + "s)" : "";
   return [
     doc.one_liner,
-    ...doc.decisions.map((i) => "决定 · " + i.text),
+    ...doc.decisions.map((i) => "决定 · " + i.text + at(i)),
     ...doc.action_items.map((i) =>
-      ["待办", i.text, i.owner, i.due].filter(Boolean).join(" · "),
+      ["待办", i.text, i.owner, i.due].filter(Boolean).join(" · ") + at(i),
     ),
-    ...doc.discussion.map((i) => "讨论 · " + i.topic),
-    ...doc.open_questions.map((i) => "待确认 · " + i.text),
+    ...doc.discussion.map((i) => "讨论 · " + i.topic + at(i)),
+    ...doc.open_questions.map((i) => "待确认 · " + i.text + at(i)),
   ].join("\n");
 }
 
 export function ReviewEditor({
   detail,
   reload,
+  dirtyRef,
 }: {
   detail: MeetingDetail;
   reload: () => Promise<void>;
+  dirtyRef: {current:boolean};
 }) {
   const { meeting, summaries } = detail;
   const manual = summaries.find(
@@ -89,6 +93,10 @@ export function ReviewEditor({
   const initial = decode(base.notes, base.minutes ?? original);
   const changedDoc = JSON.stringify(doc) !== JSON.stringify(initial.doc);
   const dirty = changedDoc || draft.notes !== base.notes;
+  useEffect(() => {
+    dirtyRef.current = dirty || busy;
+    return () => {dirtyRef.current = false;};
+  }, [dirtyRef, dirty, busy]);
   function replace(value: Draft) {
     revision.current++;
     setDraft(value);
@@ -115,7 +123,10 @@ export function ReviewEditor({
         nextNotes: next.notes,
         nextMinutes: next.minutes,
       });
-      setPrevious(undo ? undefined : base);
+      const before = value === suggestion ? {
+        notes:draft.notes,minutes:changedDoc ? JSON.stringify(doc) : base.minutes
+      } : base;
+      setPrevious(undo ? undefined : before);
       setBase(next);
       replace(decode(next.notes, next.minutes ?? original));
       setField(0);

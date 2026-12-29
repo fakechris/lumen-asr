@@ -218,6 +218,7 @@ export function MeetingPanel({
   /** Tell the parent the request was consumed (so a repeat click re-fires). */
   onOpenMeetingConsumed?: () => void;
 }) {
+  const dirtyReview=useRef(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // 问会议 state lives here, not in the library: opening a citation unmounts
   // the library, and checking citations one by one must not lose the answer.
@@ -241,6 +242,10 @@ export function MeetingPanel({
   // clicking the same meeting's notification again later still re-opens it.
   useEffect(() => {
     if (openMeeting) {
+      if (dirtyReview.current && !window.confirm("修改尚未保存，放弃修改并切换会议？")) {
+        onOpenMeetingConsumed?.();
+        return;
+      }
       setOpenSeek(null);
       setSelectedId(openMeeting.id);
       onOpenMeetingConsumed?.();
@@ -252,7 +257,11 @@ export function MeetingPanel({
       <MeetingDetailView
         meetingId={selectedId}
         initialSeekSeconds={openSeek}
-        onBack={() => setSelectedId(null)}
+        key={selectedId}
+        dirtyReview={dirtyReview}
+        onBack={() => {
+          if (!dirtyReview.current || window.confirm("修改尚未保存，放弃修改并返回？")) setSelectedId(null);
+        }}
         onError={onError}
         onNavigate={onNavigate}
         onToast={onToast}
@@ -2801,6 +2810,7 @@ function MeetingTrimDialog({
 // more 纪要/逐字稿 tab toggle. A "查看完整纪要" entry still opens the full minutes.
 
 function MeetingDetailView({
+  dirtyReview,
   meetingId,
   initialSeekSeconds,
   onBack,
@@ -2813,6 +2823,7 @@ function MeetingDetailView({
   /** Scroll the transcript to (and park the player at) this many seconds
    * once the meeting has loaded — a 问会议 citation open. */
   initialSeekSeconds?: number | null;
+  dirtyReview: MutableRefObject<boolean>;
   onBack: () => void;
   onError: (e: string | null) => void;
   onNavigate?: (tab: TabId) => void;
@@ -3323,7 +3334,7 @@ function MeetingDetailView({
           <div className="meeting-detail-body">
             <aside className="card meeting-index">
               {(detail.meeting.status === "ready" || detail.meeting.status === "failed") && (
-                <ReviewEditor key={meetingId} detail={detail} reload={load} />
+                <ReviewEditor dirtyRef={dirtyReview} key={meetingId} detail={detail} reload={load} />
               )}
               <MinutesIndex
                 detail={detail}
