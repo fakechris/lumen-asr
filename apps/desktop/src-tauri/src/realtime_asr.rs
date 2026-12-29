@@ -1,7 +1,6 @@
 //! Realtime (streaming) cloud ASR sessions for dictation: audio streams up
-//! while the user speaks, partial transcripts stream back, and the final
-//! text is ready ~immediately after speech ends — no post-stop batch round
-//! trip and no LLM correction pass (hotwords bias the recognizer itself).
+//! while the user speaks. Two-pass dictation can forward confirmed snapshots
+//! for optional cleanup. The final response owns the transcript.
 //!
 //! Two providers today:
 //! - OpenAI Realtime **transcription session** (`gpt-realtime-transcribe`):
@@ -51,7 +50,7 @@ pub struct RealtimeConfig {
     pub base_url: String,
     /// Optional BCP-47 language hint.
     pub language: String,
-    /// Hotwords biasing the recognizer (replaces the LLM correction pass).
+    /// Hotwords biasing the recognizer.
     pub hotwords: Vec<String>,
     pub model: String,
     pub two_pass: bool,
