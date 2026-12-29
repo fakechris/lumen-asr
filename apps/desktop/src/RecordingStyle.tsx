@@ -9,6 +9,7 @@ export function RecordingStyle({ meetingId }: { meetingId: string }) {
   const [choice, setChoice] = useState<Choice>();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const revision = useRef(0);
 
   useEffect(() => {
@@ -36,7 +37,7 @@ export function RecordingStyle({ meetingId }: { meetingId: string }) {
       disposed = true;
       window.clearTimeout(timer);
     };
-  }, [meetingId]);
+  }, [meetingId, refresh]);
 
   async function save(series: boolean, name: string) {
     revision.current++;
@@ -61,7 +62,7 @@ export function RecordingStyle({ meetingId }: { meetingId: string }) {
       {styles.map(s => <option value={s.id} key={s.id}>{s.name}</option>)}
     </select></label>;
   }
-  return <details style={{ padding: "6px 0", fontSize: 13 }}>
+  return <details onToggle={e => { if (e.currentTarget.open) setRefresh(x => x+1); }} style={{ padding: "6px 0", fontSize: 13 }}>
     <summary style={{cursor:"pointer"}}>纪要模板 · {effective}</summary>
     <div>{picker("仅本场", selected, false)}</div>
     {linked && <div>{picker("系列默认", series, true)}</div>}

@@ -83,7 +83,7 @@ impl Store {
     }
 
     pub fn meeting_style(&self, id: Uuid) -> Result<(bool, Option<String>, Option<String>)> {
-        Ok(self.conn.query_row("SELECT m.series IS NOT NULL,coalesce(m.resolved,m.selected),s.template
+        Ok(self.conn.query_row("SELECT m.series IS NOT NULL,m.selected,s.template
           FROM meeting_styles m LEFT JOIN series_styles s ON m.series=s.series WHERE m.meeting_id=?1",
           [id.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.unwrap_or_default())
     }
@@ -121,10 +121,10 @@ impl Store {
     }
 
     /// Both draft and final readers use the winning choice, including after restart.
-    pub fn freeze_style(&self, id: Uuid, name: &str) -> Result<String> {
+    pub fn freeze_style(&self, id: Uuid, snapshot: &str) -> Result<String> {
         Ok(self.conn.query_row("INSERT INTO meeting_styles(meeting_id,resolved) VALUES(?1,?2)
           ON CONFLICT(meeting_id) DO UPDATE SET resolved=coalesce(resolved,excluded.resolved) RETURNING resolved",
-          params![id.to_string(),name],|r|r.get(0))?)
+          params![id.to_string(),snapshot],|r|r.get(0))?)
     }
 
     /// Insert a new meeting row.

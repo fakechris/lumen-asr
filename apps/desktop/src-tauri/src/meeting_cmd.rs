@@ -1742,6 +1742,13 @@ pub fn stop_meeting_recording(
     // Kick off transcription in the background so the stop command returns now.
     // Draft minutes from the live transcript run alongside, outside the
     // processing pipeline, so the user has minutes long before it finishes.
+    if let Ok(cfg) = state.config.lock() {
+        let global = cfg.meeting.minutes_template.clone();
+        drop(cfg);
+        if let Err(error) = with_store(&state, |s| frozen_style(s, id, &global)) {
+            tracing::warn!(%error,"will retry template selection during processing");
+        }
+    }
     crate::meeting_draft::spawn_draft_minutes(app.clone(), id, live_lines);
     spawn_meeting_processing(app, id, summary.wav_path.clone(), system_wav);
 
@@ -2123,8 +2130,8 @@ fn pick_style(
     store: &Store,
     id: Uuid,
     global: &str,
-) -> (bool, Option<String>, Option<String>, String) {
-    let (linked, selected, series) = store.meeting_style(id).unwrap_or_default();
+) -> Result<(bool, Option<String>, Option<String>, String), String> {
+    let (linked, selected, series) = store.meeting_style(id).map_err(|e| e.to_string())?;
     let available = list_minutes_templates();
     let choice = [selected.as_deref(), series.as_deref()]
         .into_iter()
@@ -2132,12 +2139,40 @@ fn pick_style(
         .find(|name| available.iter().any(|t| t.id.eq_ignore_ascii_case(name)))
         .unwrap_or(global);
     let effective = resolve_minutes_template(choice).name;
-    (linked, selected, series, effective)
+    Ok((linked, selected, series, effective))
 }
 
-pub(crate) fn frozen_style(store: &Store, id: Uuid, global: &str) -> String {
-    let name = pick_style(store, id, global).3;
-    store.freeze_style(id, &name).unwrap_or(name)
+pub(crate) fn frozen_style(
+    store: &Store,
+    id: Uuid,
+    global: &str,
+) -> Result<lumen_meeting::MinutesTemplate, String> {
+    let template = resolve_minutes_template(&pick_style(store, id, global)?.3);
+    let json = serde_json::to_string(&template).map_err(|e| e.to_string())?;
+    let frozen = store.freeze_style(id, &json).map_err(|e| e.to_string())?;
+    serde_json::from_str(&frozen).map_err(|e| e.to_string())
+}
+
+#[test]
+fn meeting_template_precedence_and_freeze() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("styles.sqlite")).unwrap();
+    let m = Meeting::new();
+    store.create_meeting(&m).unwrap();
+    store.link_series(m.id, "team").unwrap();
+    store
+        .choose_style(m.id, true, Some("action-items"))
+        .unwrap();
+    store
+        .choose_style(m.id, false, Some("unavailable-template"))
+        .unwrap();
+    assert_eq!(pick_style(&store, m.id, "").unwrap().3, "action-items");
+    let default = resolve_minutes_template("");
+    store
+        .choose_style(m.id, false, Some(&default.name))
+        .unwrap();
+    assert_eq!(frozen_style(&store, m.id, "action-items").unwrap(), default);
+    assert_eq!(frozen_style(&store, m.id, "").unwrap(), default);
 }
 
 #[tauri::command]
@@ -2166,7 +2201,7 @@ pub fn meeting_style(
                 .map_err(|e| e.to_string())
         })?;
     }
-    with_store(&state, |s| Ok(pick_style(s, meeting_id, &global)))
+    with_store(&state, |s| pick_style(s, meeting_id, &global))
 }
 
 /// Serialized minutes-template preference for the settings UI.
@@ -2815,11 +2850,12 @@ async fn process_meeting_pipeline(
         // template from `<data_dir>/minutes-templates/*.md`). Empty/unknown
         // names resolve to the built-in default, whose empty body keeps the
         // pre-template prompt.
-        template: Some(resolve_minutes_template(&frozen_style(
-            &store,
-            meeting_id,
-            &minutes_template_name,
-        ))),
+        template: Some(
+            frozen_style(&store, meeting_id, &minutes_template_name).unwrap_or_else(|error| {
+                tracing::warn!(%error,"minutes template snapshot unavailable");
+                resolve_minutes_template(&minutes_template_name)
+            }),
+        ),
     });
 
     // Feed the user's personal dictionary into the post-ASR correction pass
