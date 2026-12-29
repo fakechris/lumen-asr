@@ -950,9 +950,8 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         None
     };
     state.audio.start().map_err(|error| {
-        // Capture start failed: the chunked worker spawned above must not
-        // linger waiting for audio that will never arrive.
-        shutdown_chunked(state);
+        // Both workers are created before capture starts.
+        abort_realtime(state);
         cancel_pane_target_discovery();
         state.context.clear_active();
         error.to_string()
@@ -2005,6 +2004,7 @@ pub fn cancel_recording_inner(state: &AppState) -> Result<(), String> {
         .edit_learning
         .clear_pending("dictation_cancelled_before_insertion");
     cancel_pane_target_discovery();
+    abort_realtime(state);
     if state.audio.is_recording() {
         let _ = state.audio.stop();
     }
@@ -3695,6 +3695,37 @@ mod attempt_metric_tests {
                 "minimax has no realtime engine"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_detaches_the_realtime_worker_before_audio_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_sensevoice(dir.path(), dir.path().join("sv"));
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.asr.provider = "volcengine".into();
+            cfg.asr.api_key = "test-only".into();
+            cfg.asr.realtime_enabled = true;
+            cfg.asr.volc_dictation_mode = crate::config::VolcDictationMode::Incremental;
+            cfg.corrector.enabled = true;
+            cfg.corrector.provider = "openai_compatible".into();
+            cfg.output.cleanup = "medium".into();
+        }
+        maybe_start_realtime(&state, None);
+        let sender = state
+            .realtime
+            .lock()
+            .as_ref()
+            .unwrap()
+            .revision
+            .as_ref()
+            .unwrap()
+            .sender();
+        cancel_recording_inner(&state).unwrap();
+        assert!(state.realtime.lock().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), sender.closed())
+            .await
+            .unwrap();
     }
 
     #[test]

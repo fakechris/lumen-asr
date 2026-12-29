@@ -7,6 +7,7 @@ use crate::corrector_svc::{
 };
 use lumen_corrector::{CorrectOutcome, CorrectorFallbackReason};
 use lumen_prompts::IntentSpec;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -19,8 +20,7 @@ pub(crate) struct Revision {
     output: watch::Receiver<Option<(String, CorrectOutcome)>>,
     task: tokio::task::JoinHandle<()>,
     identity: CorrectorRunIdentity,
-    profile: String,
-    endpoint: String,
+    snapshot: Arc<AppConfig>,
 }
 impl Drop for Revision {
     fn drop(&mut self) {
@@ -42,8 +42,8 @@ impl Revision {
             return None;
         }
         let identity = run_identity(&config, IntentSpec::Default);
-        let profile = config.corrector.active_profile_id.clone();
-        let endpoint = config.corrector.base_url.clone();
+        let snapshot = Arc::new(config);
+        let config = Arc::clone(&snapshot);
         let (input, mut changes) = watch::channel(String::new());
         let (results, output) = watch::channel(None);
         let task = tokio::spawn(async move {
@@ -77,8 +77,7 @@ impl Revision {
             output,
             task,
             identity,
-            profile,
-            endpoint,
+            snapshot,
         })
     }
     pub fn sender(&self) -> watch::Sender<String> {
@@ -88,8 +87,9 @@ impl Revision {
     pub fn matches(&self, config: &AppConfig, intent: &IntentSpec) -> bool {
         enabled(config, intent)
             && self.identity == run_identity(config, IntentSpec::Default)
-            && self.profile == config.corrector.active_profile_id
-            && self.endpoint == config.corrector.base_url
+            && self.snapshot.corrector.active_profile_id == config.corrector.active_profile_id
+            && self.snapshot.corrector.base_url == config.corrector.base_url
+            && self.snapshot.corrector.effective_api_key() == config.corrector.effective_api_key()
     }
 
     // A correction, a changed number or a late tail invalidates the previous
@@ -252,6 +252,10 @@ mod tests {
         let mut cfg = config();
         let worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
         let sender = worker.sender();
+        assert!(worker.matches(&cfg, &IntentSpec::Default));
+        cfg.corrector.api_key = "test-replacement".into();
+        assert!(!worker.matches(&cfg, &IntentSpec::Default));
+        cfg.corrector.api_key.clear();
         cfg.corrector.active_profile_id.push_str("-other");
         assert!(!worker.matches(&cfg, &IntentSpec::Default));
         drop(worker);

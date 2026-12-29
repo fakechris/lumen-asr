@@ -338,7 +338,9 @@ impl RealtimeSession {
             commit_sent.load(std::sync::atomic::Ordering::SeqCst) && awaiting.is_empty()
         };
         tokio::spawn(async move {
-            while let Some(frame) = reader.next().await {
+            while let Some(frame) =
+                tokio::select! { frame=reader.next()=>frame, _=tx.closed()=>return }
+            {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
