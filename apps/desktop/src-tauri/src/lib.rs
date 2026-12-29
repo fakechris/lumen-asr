@@ -35,6 +35,7 @@ mod meeting_journal;
 mod meeting_live;
 mod meeting_mic_aec;
 mod meeting_queue;
+mod incremental_revision;
 mod meeting_realtime;
 mod meeting_input;
 mod meeting_system_audio;
