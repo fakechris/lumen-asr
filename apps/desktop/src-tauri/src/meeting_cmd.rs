@@ -304,6 +304,7 @@ pub struct MeetingRecordingDto {
 pub struct MeetingRecordingOwner {
     active_id: Option<Uuid>,
     clock: Option<std::time::Instant>,
+    paused_at: Option<Instant>,
     last_completed: Option<MeetingRecordingDto>,
 }
 
@@ -1284,6 +1285,7 @@ fn start_meeting_recording_with_targets(
         }
     }
 
+    recording_owner.paused_at = None;
     recording_owner.clock = Some(t0);
     recording_owner.started(meeting_id);
     tracing::info!(meeting_id = %meeting_id, "meeting recording started");
@@ -2347,21 +2349,35 @@ fn meeting_detection_capability() -> bool {
 /// session when one engaged at start, else the cpal recorder.
 #[tauri::command]
 pub fn pause_meeting_recording(state: State<'_, AppState>) -> Result<(), String> {
+    let mut owner = state
+        .meeting_recording_owner
+        .lock()
+        .map_err(|_| "录音状态不可用")?;
     if !state.meeting_mic_aec.set_paused(true) {
         state.meeting_recorder.pause().map_err(|e| e.to_string())?;
     }
     // Keep the system track's timeline in lockstep with the mic's.
     state.meeting_system_audio.set_paused(true);
+    owner.paused_at.get_or_insert_with(Instant::now);
     Ok(())
 }
 
 /// Resume a paused meeting recording.
 #[tauri::command]
 pub fn resume_meeting_recording(state: State<'_, AppState>) -> Result<(), String> {
+    let mut owner = state
+        .meeting_recording_owner
+        .lock()
+        .map_err(|_| "录音状态不可用")?;
     if !state.meeting_mic_aec.set_paused(false) {
         state.meeting_recorder.resume().map_err(|e| e.to_string())?;
     }
     state.meeting_system_audio.set_paused(false);
+    if let Some(at) = owner.paused_at.take() {
+        if let Some(clock) = owner.clock.as_mut() {
+            *clock += at.elapsed();
+        }
+    }
     Ok(())
 }
 
@@ -3360,19 +3376,17 @@ pub async fn live_snapshot(
         if owner.active_id != Some(meeting_id) {
             return Err("录音已结束".into());
         }
-        owner.clock.ok_or("录音时钟不可用")?.elapsed().as_secs_f64()
+        owner
+            .paused_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(owner.clock.ok_or("录音时钟不可用")?)
+            .as_secs_f64()
     };
-    let mut rows = Vec::new();
-    if history {
-        let path = crate::meeting_journal::journal_path(
-            &default_data_dir().join("meetings"),
-            &meeting_id.to_string(),
-        );
-        for line in crate::meeting_journal::stable_lines(&path) {
-            rows.push(serde_json::json!({"meetingId":meeting_id, "segmentId":line.segment_id, "revision":-1,
-                "track":line.track,"startSeconds":line.start_seconds,"endSeconds":line.end_seconds,"text":line.text,"isFinal":true}));
-        }
-    }
+    let rows = if history {
+        state.meeting_live.snapshot(&meeting_id.to_string())
+    } else {
+        Vec::new()
+    };
     Ok(serde_json::json!({"seconds":seconds,"rows":rows}))
 }
 

@@ -1761,10 +1761,11 @@ function LiveTranscript({
     [ordered, annotations, selfIdentityId],
   );
 
+  const followLive = useRef(true);
   // Keep the newest text in view — but never yank the viewport (and the
   // fixed-positioned menu with it) while the user has a menu open.
   useEffect(() => {
-    if (menuFor !== null) return;
+    if (menuFor !== null || !followLive.current) return;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [ordered, menuFor]);
@@ -1850,7 +1851,11 @@ function LiveTranscript({
         ref={scrollRef}
         // The menu is fixed-positioned from the chip's rect at open time; any
         // scroll would leave it floating detached, so close it instead.
-        onScroll={closeMenus}
+        onScroll={e => {
+          const el = e.currentTarget;
+          followLive.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          closeMenus();
+        }}
       >
         {active ? (
           <div className="meeting-live-text">

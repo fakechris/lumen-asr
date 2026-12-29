@@ -54,7 +54,7 @@ use lumen_asr::{
     StreamingRecognizer, StreamingStream,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::meeting_draft::{LiveLine, LiveTranscriptLog};
@@ -79,7 +79,7 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 /// (shared `t0` across tracks).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LiveTranscriptEvent {
+pub(crate) struct LiveTranscriptEvent {
     /// Meeting this event belongs to (the UI filters stale listeners).
     meeting_id: String,
     /// Stable segment identity, e.g. `mic-0`, `system-3`.
@@ -344,6 +344,7 @@ const ANNOTATION_NOTICE_CAPACITY: usize = 16;
 /// Held in `AppState`; cross-platform and Send + Sync.
 #[derive(Default)]
 pub struct MeetingLive {
+    stable: Mutex<std::collections::HashMap<String, LiveTranscriptEvent>>,
     inner: Mutex<Option<Worker>>,
 }
 
@@ -429,6 +430,18 @@ impl MeetingLive {
         }
     }
 
+    pub(crate) fn snapshot(&self, id: &str) -> Vec<LiveTranscriptEvent> {
+        self.stable
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|e| e.meeting_id == id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Stop the active worker (if any) and wait for it to drain the last
     /// segment. Called from `stop_meeting_recording` after the recorder has
     /// been stopped (which drops the fan-out senders and naturally ends the
@@ -442,7 +455,11 @@ impl MeetingLive {
             return Vec::new();
         };
         worker.stop.store(true, Ordering::SeqCst);
-        worker.handle.join().unwrap_or_default()
+        let lines = worker.handle.join().unwrap_or_default();
+        if let Ok(mut map) = self.stable.lock() {
+            map.clear();
+        }
+        lines
     }
 }
 
@@ -1912,20 +1929,30 @@ fn emit(
     update: SegmentUpdate,
     speaker: Option<LiveSpeaker>,
 ) {
-    let _ = app.emit(
-        "meeting-live-transcript",
-        LiveTranscriptEvent {
-            meeting_id: meeting_id.to_string(),
-            segment_id: update.segment_id,
-            revision: update.revision,
-            track,
-            start_seconds: update.start_seconds,
-            end_seconds: update.end_seconds,
-            text: update.text,
-            is_final: update.is_final,
-            speaker,
-        },
-    );
+    let event = LiveTranscriptEvent {
+        meeting_id: meeting_id.to_string(),
+        segment_id: update.segment_id,
+        revision: update.revision,
+        track,
+        start_seconds: update.start_seconds,
+        end_seconds: update.end_seconds,
+        text: update.text,
+        is_final: update.is_final,
+        speaker,
+    };
+    // Publish to the in-memory snapshot before notifying subscribers. The
+    // crash journal is asynchronous and need not contain speaker revisions.
+    if event.is_final {
+        let state = app.state::<crate::AppState>();
+        if let Ok(mut map) = state.meeting_live.stable.lock() {
+            if event.text.trim().is_empty() {
+                map.remove(&event.segment_id);
+            } else {
+                map.insert(event.segment_id.clone(), event.clone());
+            }
+        };
+    }
+    let _ = app.emit("meeting-live-transcript", event);
 }
 
 #[cfg(test)]
