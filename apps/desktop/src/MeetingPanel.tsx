@@ -11,6 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api } from "./api";
+import { ReviewEditor } from "./ReviewEditor";
 import {
   useMeetingModels,
   type MeetingModels,
@@ -3321,6 +3322,9 @@ function MeetingDetailView({
         <>
           <div className="meeting-detail-body">
             <aside className="card meeting-index">
+              {(detail.meeting.status === "ready" || detail.meeting.status === "failed") && (
+                <ReviewEditor key={meetingId} detail={detail} reload={load} />
+              )}
               <MinutesIndex
                 detail={detail}
                 minutes={minutes}

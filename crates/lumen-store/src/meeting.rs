@@ -194,7 +194,7 @@ impl Store {
         )?;
         transaction.execute("DELETE FROM speakers WHERE meeting_id=?1", params![&id])?;
         transaction.execute(
-            "DELETE FROM meeting_summaries WHERE meeting_id=?1",
+            "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND model IS NOT 'user-edited'",
             params![&id],
         )?;
         transaction.execute(
@@ -271,6 +271,51 @@ impl Store {
             params![id.to_string(), notes],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Compare and swap both inputs so a delayed suggestion cannot erase another edit.
+    pub fn edit_review(
+        &self,
+        id: Uuid,
+        notes: &str,
+        next_notes: &str,
+        minutes: Option<&str>,
+        next_minutes: Option<&str>,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let meeting = self
+            .get_meeting(id)?
+            .ok_or_else(|| anyhow::anyhow!("会议已删除"))?;
+        anyhow::ensure!(
+            matches!(meeting.status, MeetingStatus::Ready | MeetingStatus::Failed),
+            "请在处理结束后保存"
+        );
+        let current = self
+            .list_summaries(id)?
+            .into_iter()
+            .find(|s| s.kind == SummaryKind::Summary && s.model.as_deref() == Some("user-edited"));
+        anyhow::ensure!(
+            meeting.notes == notes && current.as_ref().map(|s| s.content.as_str()) == minutes,
+            "已有更新，未覆盖。请复制当前修改后重新打开。"
+        );
+        if next_notes != notes {
+            self.set_meeting_notes(id, next_notes)?;
+        }
+        if next_minutes != minutes {
+            if let Some(row) = current {
+                tx.execute(
+                    "DELETE FROM meeting_summaries WHERE id=?1",
+                    [row.id.to_string()],
+                )?;
+            }
+            if let Some(value) = next_minutes {
+                let mut row = MeetingSummary::new(id, SummaryKind::Summary, value);
+                row.model = Some("user-edited".into());
+                insert_summary(&tx, &row)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_meeting(&self, id: Uuid) -> Result<Option<Meeting>> {
@@ -419,7 +464,7 @@ impl Store {
         )?;
         transaction.execute("DELETE FROM speakers WHERE meeting_id=?1", params![id])?;
         transaction.execute(
-            "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND kind<>?2",
+            "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND kind<>?2 AND model IS NOT 'user-edited'",
             params![id, SummaryKind::MinutesDraft.as_str()],
         )?;
         transaction.commit()?;
@@ -922,7 +967,7 @@ impl Store {
                 SELECT id, meeting_id, kind, content, created_at, model
                 FROM meeting_summaries
                 WHERE meeting_id=?1 AND kind=?2
-                ORDER BY created_at DESC
+                ORDER BY (model IS 'user-edited') DESC, created_at DESC
                 LIMIT 1
                 "#,
                 params![meeting_id.to_string(), kind.as_str()],
@@ -939,7 +984,7 @@ impl Store {
             SELECT id, meeting_id, kind, content, created_at, model
             FROM meeting_summaries
             WHERE meeting_id=?1
-            ORDER BY created_at DESC
+            ORDER BY (model IS 'user-edited') DESC,created_at DESC
             "#,
         )?;
         let rows = statement.query_map(params![meeting_id.to_string()], map_summary)?;
@@ -1151,6 +1196,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn review_rejects_stale_edits_and_preserves_changes_on_regeneration() {
+        let (_dir, store) = open_store();
+        let mut m = Meeting::new();
+        m.status = MeetingStatus::Ready;
+        store.create_meeting(&m).unwrap();
+        store
+            .edit_review(m.id, "", "one", None, Some("manual"))
+            .unwrap();
+        assert!(store.edit_review(m.id, "", "late", None, None).is_err());
+        store.clear_meeting_transcript(m.id).unwrap();
+        store
+            .save_summary(&MeetingSummary::new(
+                m.id,
+                SummaryKind::Summary,
+                "automatic",
+            ))
+            .unwrap();
+        assert_eq!(store.list_summaries(m.id).unwrap()[0].content, "manual");
+        store
+            .edit_review(m.id, "one", "", Some("manual"), None)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_summary(m.id, SummaryKind::Summary)
+                .unwrap()
+                .unwrap()
+                .content,
+            "automatic"
+        );
+        assert_eq!(store.get_meeting(m.id).unwrap().unwrap().notes, "");
     }
 
     #[test]

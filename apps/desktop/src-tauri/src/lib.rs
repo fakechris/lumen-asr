@@ -866,6 +866,8 @@ pub fn run() {
             meeting_cmd::search_meetings,
             meeting_cmd::ask_meetings,
             meeting_cmd::get_meeting_detail,
+            meeting_cmd::edit_review,
+            meeting_cmd::suggest_review,
             meeting_cmd::save_meeting_notes,
             meeting_cmd::rename_meeting,
             meeting_cmd::trim_meeting_audio,
