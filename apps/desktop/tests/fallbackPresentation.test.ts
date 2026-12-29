@@ -87,3 +87,9 @@ test("history labels the local engine when cloud ASR timed out", () => {
     "sensevoice（在线超时，改用本地）",
   );
 });
+
+test("a slow tail preserves the checked prefix in both notices", () => {
+  const message = "末段校对超时，已保留前文校对和末段原文";
+  assert.equal(correctorFallbackNotice("tail_timeout"), message);
+  assert.equal(correctorFallbackKeptText("tail_timeout"), message);
+});

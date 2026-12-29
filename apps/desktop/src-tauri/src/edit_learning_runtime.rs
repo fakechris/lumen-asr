@@ -191,6 +191,7 @@ impl DesktopEditLearning {
         pane: Option<LockedPane>,
     ) -> Result<DesktopObservedInsertionOutcome, String> {
         let executor = Arc::new(DesktopInsertionExecutor {
+            target_pid: target.and_then(|app| app.process_id),
             config: config.clone(),
             outcome: Mutex::new(None),
         });
@@ -209,7 +210,12 @@ impl DesktopEditLearning {
                 target_bundle_id = ?target.and_then(|value| value.bundle_id.as_deref()),
                 "edit-learning target unavailable; inserting without observation"
             );
-            let insertion = crate::inject_cmd::insert_with_config(config, text).await?;
+            let insertion = crate::inject_cmd::insert_with_config(
+                config,
+                text,
+                target.and_then(|app| app.process_id),
+            )
+            .await?;
             if is_observable_insertion(insertion.strategy) {
                 self.engine.report_observation_failure(
                     ObservedInsertion {
@@ -352,6 +358,7 @@ fn observation_failure_reason(error: &EngineError) -> &'static str {
 }
 
 struct DesktopInsertionExecutor {
+    target_pid: Option<u32>,
     config: InjectConfig,
     outcome: Mutex<Option<InsertOutcome>>,
 }
@@ -359,7 +366,8 @@ struct DesktopInsertionExecutor {
 #[async_trait]
 impl InsertionExecutor for DesktopInsertionExecutor {
     async fn insert(&self, text: &str) -> Result<lumen_edit_learning::InsertionOutcome, String> {
-        let outcome = crate::inject_cmd::insert_with_config(&self.config, text).await?;
+        let outcome =
+            crate::inject_cmd::insert_with_config(&self.config, text, self.target_pid).await?;
         let strategy = strategy_name(outcome.strategy).to_owned();
         *self
             .outcome

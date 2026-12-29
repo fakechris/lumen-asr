@@ -11,6 +11,7 @@ use tokio::sync::watch;
 const MAX_EARLY_REQUESTS: usize = 8;
 const MAX_ADAPTIVE_REQUESTS: usize = 96;
 const LONG_TURN_BYTES: usize = 512;
+const SHORT_TAIL_BYTES: usize = 128;
 const LONG_TURN_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_TURN_BYTES: usize = 8192;
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
@@ -20,6 +21,9 @@ const FINAL_BUDGET: Duration = Duration::from_millis(1500);
 pub(crate) struct Snapshot {
     pub text: String,
     pub preview: bool,
+    // Byte boundary of the latest server confirmation still present
+    // verbatim in this preview. Never infer it from punctuation alone.
+    pub confirmed_bytes: usize,
 }
 
 impl From<&str> for Snapshot {
@@ -27,6 +31,7 @@ impl From<&str> for Snapshot {
         Self {
             text: text.to_owned(),
             preview: false,
+            confirmed_bytes: 0,
         }
     }
 }
@@ -44,6 +49,9 @@ struct Checked {
 struct Cache {
     confirmed: Option<Arc<Checked>>,
     draft: Option<Arc<Checked>>,
+    // Short alternatives may reappear in the final after a late ASR rewrite.
+    // They may only satisfy exact matches, never supply a prefix.
+    recent: Vec<Arc<Checked>>,
     // Wake finish even when this snapshot was coalesced or rejected.
     deferred: Option<Arc<str>>,
 }
@@ -192,12 +200,66 @@ fn patch_word(source: &str, revised: &str, text: &str) -> Option<String> {
 }
 
 impl Cache {
+    fn remember(&mut self, checked: &Arc<Checked>) {
+        if checked.turn_start != 0 || checked.source.len() > MAX_TURN_BYTES {
+            return;
+        }
+        self.recent.retain(|item| item.source != checked.source);
+        self.recent.insert(0, Arc::clone(checked));
+        self.recent.truncate(3);
+    }
+
+    fn timed_out(&self, text: &str) -> CorrectOutcome {
+        if let Some((item, tail)) = self.split(text) {
+            // retain_source replaces a rejected turn with its verbatim
+            // source. Any remaining difference is a prior accepted edit.
+            if item.source != item.answer.result.text {
+                let mut answer = item.answer.clone();
+                answer.result.model_applied = true;
+                answer.result.text.push_str(tail);
+                answer.result.fallback_reason = Some(CorrectorFallbackReason::Timeout);
+                return answer;
+            }
+        }
+        let mut result = lumen_corrector::preprocess_only(text, &Default::default());
+        result.text = text.to_owned();
+        result.fallback_reason = Some(CorrectorFallbackReason::Timeout);
+        result.into()
+    }
+
+    // A rejected edit is never used as history or returned as a correction.
+    // Its confirmed ASR sentence is still a safe boundary when later input
+    // contains those exact bytes. Keep earlier verified edits if compatible.
+    fn retain_source(&mut self, checked: &Checked) {
+        let mut raw = checked.clone();
+        let text = raw.source.as_str();
+        // Do not propagate warnings or discarded output from a rejected turn.
+        raw.answer = lumen_corrector::preprocess_only(text, &Default::default()).into();
+        raw.answer.result.text = if let Some((prior, tail)) = self.split(text) {
+            raw.answer.warnings.clone_from(&prior.answer.warnings);
+            format!("{}{tail}", prior.answer.result.text)
+        } else {
+            text.to_owned()
+        };
+        raw.turn_start = 0;
+        raw.output_start = 0;
+        self.confirmed = Some(Arc::new(raw));
+    }
+
     fn reusable(&self, text: &str) -> Option<Arc<Checked>> {
-        let entries = [&self.confirmed, &self.draft];
+        let entries = [
+            self.confirmed
+                .as_ref()
+                .filter(|c| c.answer.result.model_applied),
+            self.draft.as_ref(),
+        ];
         for item in entries.into_iter().flatten() {
             if item.source == text {
                 return Some(Arc::clone(item));
             }
+        }
+        if let Some(item) = self.recent.iter().find(|item| item.source == text) {
+            return Some(Arc::clone(item));
         }
         for item in entries.into_iter().flatten() {
             if added_period(&item.source, text) && item.answer.result.text.ends_with(['。', '.']) {
@@ -251,7 +313,8 @@ async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
         Some((item, tail)) => {
             let prior = &item.source[item.turn_start..];
             let edited = &item.answer.result.text[item.output_start..];
-            let history = (prior.len() + edited.len() <= 4096).then_some((prior, edited));
+            let history = (item.answer.result.model_applied && prior.len() + edited.len() <= 4096)
+                .then_some((prior, edited));
             let start = text.len() - tail.trim_start().len();
             (
                 start,
@@ -344,15 +407,34 @@ impl Revision {
                 MAX_EARLY_REQUESTS
             };
             let mut requests = 0;
+            let mut last_requested_bytes = 0;
             let mut last_request = tokio::time::Instant::now();
             let mut cache = Cache::default();
-            while changes.changed().await.is_ok() {
+            let mut last_boundary = String::new();
+            let mut revisit_preview = false;
+            while revisit_preview || changes.changed().await.is_ok() {
+                revisit_preview = false;
                 // Pause detection already coalesces previews. During drain,
                 // start immediately so the request overlaps the final ASR pass.
                 if !changes.borrow().preview {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                let input = changes.borrow_and_update().clone();
+                let mut input = changes.borrow_and_update().clone();
+                // A longer preview can replace a pending confirmation while
+                // we're waiting on the model. Process that boundary first,
+                // then pick up the newest preview without buffering a queue.
+                if adaptive && input.preview && input.text.len() >= LONG_TURN_BYTES {
+                    if let Some(prefix) = input.text.get(..input.confirmed_bytes) {
+                        if sentence_end(prefix) && prefix != last_boundary {
+                            input.text.truncate(input.confirmed_bytes);
+                            input.preview = false;
+                            revisit_preview = true;
+                        }
+                    }
+                }
+                if !input.preview {
+                    last_boundary.clone_from(&input.text);
+                }
                 let text = input.text.trim();
                 if text.is_empty() || (input.preview && !adaptive) {
                     continue;
@@ -370,10 +452,27 @@ impl Revision {
                     }
                     // Short pauses are useful at the start. For long sessions,
                     // aggregate small turns so the request budget lasts.
+                    // Count new audio transcript bytes, not the full draft:
+                    // a long, still-open sentence would otherwise trigger a
+                    // request on every revision. Reserve the next slot for
+                    // confirmation if the server is providing boundaries.
+                    let growth = text.len().saturating_sub(last_requested_bytes);
+                    let wait_for_confirmation = input.preview
+                        && cache.confirmed.is_some()
+                        && last_request.elapsed() < LONG_TURN_INTERVAL * 2;
+                    // Once a rolling transcript is long, previews should not
+                    // spend the short-session budget just before a confirmed
+                    // sentence arrives.
+                    // A short tail (such as a time or number) remains cheap
+                    // even if its already checked prefix is very long.
+                    let long_session = (text.len() >= LONG_TURN_BYTES
+                        && turn.len() > SHORT_TAIL_BYTES)
+                        || requests >= MAX_EARLY_REQUESTS;
                     if adaptive
-                        && requests >= MAX_EARLY_REQUESTS
-                        && turn.len() < LONG_TURN_BYTES
-                        && last_request.elapsed() < LONG_TURN_INTERVAL
+                        && ((long_session && wait_for_confirmation)
+                            || (requests >= MAX_EARLY_REQUESTS
+                                && growth < LONG_TURN_BYTES
+                                && last_request.elapsed() < LONG_TURN_INTERVAL))
                     {
                         cache.deferred = Some(Arc::from(text));
                         if results.send(cache.clone()).is_err() {
@@ -382,6 +481,7 @@ impl Revision {
                         continue;
                     }
                     requests += 1;
+                    last_requested_bytes = text.len();
                     last_request = tokio::time::Instant::now();
                     running.send_replace(Some(input.clone()));
                     let checked = revise(&config, text, &cache).await;
@@ -398,6 +498,9 @@ impl Revision {
                             .fallback_reason
                             .is_some_and(|r| r.refused_output())
                     {
+                        if adaptive && !input.preview && sentence_end(text) {
+                            cache.retain_source(&checked);
+                        }
                         cache.deferred = Some(Arc::from(text));
                         if results.send(cache.clone()).is_ok() {
                             continue;
@@ -405,12 +508,18 @@ impl Revision {
                     }
                     break;
                 }
+                if adaptive {
+                    cache.remember(&checked);
+                }
                 // A server-finalized pause can still end mid-sentence.
                 // Retain the last safe boundary until the sentence closes.
                 if input.preview
                     || !sentence_end(text)
                     || !sentence_end(&checked.answer.result.text)
                 {
+                    if adaptive && !input.preview && sentence_end(text) {
+                        cache.retain_source(&checked);
+                    }
                     cache.draft = Some(checked);
                 } else {
                     // A delayed server confirmation can still be behind the
@@ -447,7 +556,31 @@ impl Revision {
             && self.snapshot.corrector.effective_api_key() == config.corrector.effective_api_key()
     }
 
-    pub async fn finish(mut self, config: &AppConfig, text: &str) -> CorrectOutcome {
+    #[cfg(test)]
+    async fn finish(self, config: &AppConfig, text: &str) -> CorrectOutcome {
+        self.finish_after(config, text, Duration::ZERO).await
+    }
+
+    pub async fn finish_after(
+        mut self,
+        config: &AppConfig,
+        text: &str,
+        since_stop: Duration,
+    ) -> CorrectOutcome {
+        let adaptive = config.asr.volc_dictation_mode == VolcDictationMode::Adaptive;
+        // Only a matching confirmed prefix lets us return useful work if
+        // ASR consumes the budget. Keep the full wait for a fresh correction.
+        let remaining = if adaptive && self.output.borrow().split(text).is_some() {
+            FINAL_BUDGET.saturating_sub(since_stop)
+        } else {
+            FINAL_BUDGET
+        };
+        if remaining.is_zero() {
+            let cache = self.output.borrow();
+            return cache
+                .reusable(text)
+                .map_or_else(|| cache.timed_out(text), |hit| hit.answer.clone());
+        }
         // The latest queued snapshot can match the final even though the
         // single worker is blocked on a different, obsolete preview. Never
         // spend the final budget waiting behind that request.
@@ -496,8 +629,9 @@ impl Revision {
             );
             result.answer
         };
-        let mut answer = match tokio::time::timeout(FINAL_BUDGET, request).await {
+        let mut answer = match tokio::time::timeout(remaining, request).await {
             Ok(answer) => answer,
+            Err(_) if adaptive => return self.output.borrow().timed_out(text),
             Err(_) => {
                 let mut result = lumen_corrector::preprocess_only(text, &Default::default());
                 result.fallback_reason = Some(CorrectorFallbackReason::Timeout);
@@ -610,6 +744,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_preview_preserves_a_pending_server_boundary() {
+        let prefix = "明天开会。".repeat(36);
+        let (mut cfg, server) = mock(vec![&prefix, "带电脑。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let text = format!("{prefix}带电脑");
+        worker.sender().send_replace(Snapshot {
+            text: text.clone(),
+            preview: true,
+            confirmed_bytes: prefix.len(),
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while worker.output.borrow().draft.is_none() {
+                worker.output.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            worker.output.borrow().confirmed.as_ref().unwrap().source,
+            prefix
+        );
+        let answer = worker.finish(&cfg, &text).await;
+        assert_eq!(answer.result.text, format!("{text}。"));
+        let messages = server.await.unwrap();
+        assert!(!messages[0].contains("带电脑"));
+        assert!(messages[1].contains("带电脑"));
+    }
+
+    #[tokio::test]
     async fn burst_only_sends_the_newest_confirmed_snapshot() {
         let (cfg, server) = mock(vec!["明天开会。"]).await;
         let worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
@@ -661,6 +825,7 @@ mod tests {
         worker.sender().send_replace(Snapshot {
             text: text.to_owned(),
             preview,
+            confirmed_bytes: 0,
         });
         tokio::time::timeout(Duration::from_secs(3), worker.output.changed())
             .await
@@ -818,6 +983,7 @@ mod tests {
         sender.send_replace(Snapshot {
             text: "明天下午".into(),
             preview: true,
+            confirmed_bytes: 0,
         });
         let (_stalled, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
             .await
@@ -827,6 +993,7 @@ mod tests {
         sender.send_replace(Snapshot {
             text: "明天下午开会".into(),
             preview: true,
+            confirmed_bytes: 0,
         });
         let answer = worker.finish(&cfg, "明天下午开会。").await;
         assert!(answer.result.model_applied);
@@ -842,6 +1009,7 @@ mod tests {
         worker.sender().send_replace(Snapshot {
             text: "下午4点半见".into(),
             preview: true,
+            confirmed_bytes: 0,
         });
         let answer = worker.finish(&cfg, "下午4:30见。").await;
         assert!(answer.result.model_applied);
@@ -896,6 +1064,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_pause_draft_reserves_the_next_request_for_a_sentence() {
+        let prefix = "检查状态。".repeat(36);
+        let lead = "检查设备之后".repeat(9);
+        let sentence = format!("{lead}开始整理。");
+        let (mut cfg, server) = mock(vec![&prefix, &sentence, "明天继续。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, &prefix, false).await;
+        for draft in ["开始", "开始整理", "开始整理。明天"] {
+            submit(&mut worker, &format!("{prefix}{lead}{draft}"), true).await;
+            assert!(worker.output.borrow().deferred.is_some());
+        }
+        submit(&mut worker, &format!("{prefix}{sentence}"), false).await;
+        let text = format!("{prefix}{sentence}明天继续。");
+        let answer = worker.finish(&cfg, &text).await;
+        assert!(answer.result.model_applied);
+        assert_eq!(answer.result.text, text);
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn large_unfinished_turn_does_not_spend_a_request_on_each_preview() {
+        let tail = "检查设备然后继续".repeat(26);
+        let finished = format!("{tail}完成。");
+        let mut answers = vec!["准备好了。"; MAX_EARLY_REQUESTS];
+        answers.extend([tail.as_str(), finished.as_str()]);
+        let (mut cfg, server) = mock(answers).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let mut text = String::new();
+        for _ in 0..MAX_EARLY_REQUESTS {
+            text.push_str("准备好了。");
+            submit(&mut worker, &text, false).await;
+        }
+        text.push_str(&tail);
+        submit(&mut worker, &text, true).await;
+        assert_eq!(
+            worker.output.borrow().deferred.as_deref(),
+            Some(text.as_str())
+        );
+        submit(&mut worker, &text, false).await;
+        assert!(worker.output.borrow().deferred.is_none());
+        text.push_str("完成");
+        submit(&mut worker, &text, false).await;
+        assert_eq!(
+            worker.output.borrow().deferred.as_deref(),
+            Some(text.as_str())
+        );
+        text.push('。');
+        let answer = worker.finish(&cfg, &text).await;
+        assert!(answer.result.model_applied);
+        assert_eq!(answer.result.text, text);
+        assert_eq!(server.await.unwrap().len(), MAX_EARLY_REQUESTS + 2);
+    }
+
+    #[tokio::test]
     async fn long_session_coalesces_short_turns_but_never_defers_finish() {
         let mut answers = vec!["准备好了。"; MAX_EARLY_REQUESTS];
         answers.push("开始。结束。");
@@ -925,6 +1149,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_confirmed_turn_keeps_only_source_and_never_enters_history() {
+        let (mut cfg, server) = mock(vec!["上午8点。", "下午开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "上午9点。", false).await;
+        let cache = worker.output.borrow().clone();
+        assert!(cache.reusable("上午9点。").is_none());
+        assert!(cache.split("上午8点。下午开会。").is_none());
+        assert!(cache.split("上午9点。不对，下午开会。").is_none());
+        let answer = worker.finish(&cfg, "上午9点。下午开会。").await;
+        assert_eq!(answer.result.text, "上午9点。下午开会。");
+        assert!(answer.result.model_applied);
+        let requests = server.await.unwrap();
+        let msg: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+        assert_eq!(msg.as_array().unwrap().len(), 2);
+        assert_eq!(msg[1]["content"], "下午开会。");
+    }
+
+    #[tokio::test]
+    async fn rejected_middle_turn_never_undoes_an_earlier_edit_on_timeout() {
+        let (mut cfg, server) = mock(vec!["明天开会。", "上午8点。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "嗯，明天开会。", false).await;
+        submit(&mut worker, "嗯，明天开会。上午9点。", false).await;
+        let out = worker
+            .finish_after(&cfg, "嗯，明天开会。上午9点。带电脑", FINAL_BUDGET)
+            .await;
+        assert_eq!(out.result.text, "明天开会。上午9点。带电脑");
+        assert!(out.result.model_applied);
+        assert!(out.result.discarded_text.is_none());
+        assert_eq!(
+            out.result.fallback_reason,
+            Some(CorrectorFallbackReason::Timeout)
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn rejected_preview_does_not_poison_the_next_turn() {
         let (mut cfg, server) = mock(vec!["上午8点。", "明天开会。"]).await;
         cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
@@ -935,6 +1198,56 @@ mod tests {
         let answer = worker.finish(&cfg, "明天开会。").await;
         assert_eq!(answer.result.text, "明天开会。");
         assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_release_budget_preserves_a_verified_prefix_and_exact_raw_tail() {
+        let (mut cfg, server) = mock(vec!["明天开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "嗯，明天开会。", false).await;
+        let cache = worker.output.borrow().clone();
+        for changed in ["后天开会。带电脑。", "嗯，明天开会。不对，取消。"] {
+            let result = cache.timed_out(changed);
+            assert_eq!(result.result.text, changed);
+            assert!(!result.result.model_applied);
+        }
+        let out = worker
+            .finish_after(&cfg, "嗯，明天开会。  记得带电脑", FINAL_BUDGET)
+            .await;
+        assert_eq!(out.result.text, "明天开会。  记得带电脑");
+        assert!(out.result.model_applied);
+        assert_eq!(
+            out.result.fallback_reason,
+            Some(CorrectorFallbackReason::Timeout)
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fresh_short_correction_keeps_its_wait_after_slow_asr() {
+        let (mut cfg, server) = mock(vec!["上午开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let out = worker.finish_after(&cfg, "上午开会", FINAL_BUDGET).await;
+        assert_eq!(out.result.text, "上午开会。");
+        assert!(out.result.model_applied);
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_earlier_exact_preview_can_win_without_starting_a_late_request() {
+        let (mut cfg, server) = mock(vec!["上午开会。", "下午开会。", "明天开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        for source in ["上午开会", "下午开会", "明天开会"] {
+            submit(&mut worker, source, true).await;
+        }
+        assert!(worker.output.borrow().split("上午开会。请带电脑").is_none());
+        let out = worker.finish_after(&cfg, "上午开会", FINAL_BUDGET).await;
+        assert_eq!(out.result.text, "上午开会。");
+        assert!(out.result.model_applied);
+        assert_eq!(server.await.unwrap().len(), 3);
     }
 
     #[tokio::test]

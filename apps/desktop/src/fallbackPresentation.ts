@@ -1,4 +1,5 @@
 const FALLBACK_REASON_LABELS: Record<string, string> = {
+  tail_timeout: "末段校对超时，已保留前文校对和末段原文",
   timeout: "AI 服务响应超时",
   http: "AI 服务网络请求失败",
   authentication: "AI 服务鉴权失败",
@@ -35,6 +36,7 @@ export function correctorFallbackReasonLabel(reason?: string | null): string {
 }
 
 export function correctorFallbackNotice(reason?: string | null): string {
+  if (reason === "tail_timeout") return correctorFallbackReasonLabel(reason);
   return `识别完成，校对未应用：${correctorFallbackReasonLabel(reason)}`;
 }
 
@@ -52,6 +54,7 @@ const PROVIDER_FAILURES = new Set([
 /** History copy. Provider failures did call the model; integrity failures did not call it again. */
 export function correctorFallbackKeptText(reason?: string | null): string {
   const label = correctorFallbackReasonLabel(reason);
+  if (reason === "tail_timeout") return label;
   if (reason && PROVIDER_FAILURES.has(reason)) {
     return `${label}。已保留识别文本。`;
   }

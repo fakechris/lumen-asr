@@ -17,8 +17,7 @@ use lumen_asr::{
 };
 use lumen_core::{FocusInfo, InsertStrategy, SessionRecord, SessionStatus};
 use lumen_platform_macos::{
-    activate_target, frontmost_app_name, frontmost_target, is_self_app_name, is_self_target,
-    FrontmostTarget,
+    activate_target, frontmost_app_name, frontmost_target, is_self_target, FrontmostTarget,
 };
 use lumen_prompts::IntentSpec;
 use lumen_store::{
@@ -405,49 +404,50 @@ fn cancel_pane_target_discovery() {
     }
 }
 
-/// Prepare for insert:
-/// - Hide our UI
-/// - Only re-activate cached target if *we* became frontmost
-/// - Never force-activate when the typing target is already frontmost
-///   (avoids dropping the text-field caret)
-fn restore_target_app_before_insert(app: Option<&AppHandle>) -> Option<String> {
+// Never redirect a completed dictation to another application just
+// because it acquired focus while recognition was running.
+fn target_matches(target: Option<&FrontmostTarget>, current: Option<&FrontmostTarget>) -> bool {
+    let Some(current) = current.filter(|app| !is_self_target(app)) else {
+        return false;
+    };
+    let Some(target) = target else { return false };
+    if let Some(pid) = target.process_id {
+        return current.process_id == Some(pid);
+    }
+    if let Some(bundle) = target.bundle_id.as_ref() {
+        return current.bundle_id.as_ref() == Some(bundle);
+    }
+    target.name.is_some() && target.name == current.name
+}
+
+async fn prepare_insert(
+    app: Option<&AppHandle>,
+    target: Option<&FrontmostTarget>,
+) -> (Option<String>, bool) {
     if let Some(app) = app {
         crate::capsule::set_capsule_visible(app, false, "pre-insert");
         crate::capsule::ensure_main_stays_background(app);
     }
-
-    let target = TARGET.lock().ok().and_then(|g| g.clone());
-    let current = frontmost_app_name();
-    tracing::info!(
-        target = ?target.as_ref().and_then(|t| t.name.clone()),
-        frontmost = ?current,
-        "pre-insert focus state"
-    );
-
-    let need_activate = match &current {
-        Some(c) if is_self_app_name(c) => true,
-        None => true,
-        Some(_) => false,
-    };
-
-    if need_activate {
-        if let Some(ref t) = target {
-            if !is_self_target(t) {
-                tracing::info!(
-                    name = ?t.name,
-                    bundle = ?t.bundle_id,
-                    "Lumen stole frontmost — restoring target"
-                );
-                let ok = activate_target(t);
-                tracing::info!(ok, "activate_target result");
-                std::thread::sleep(std::time::Duration::from_millis(180));
+    #[cfg(target_os = "windows")]
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut current = frontmost_target();
+    if current.as_ref().is_none_or(is_self_target) {
+        if let Some(target) = target.filter(|t| !is_self_target(t)) {
+            let _ = activate_target(target);
+            let start = Instant::now();
+            loop {
+                current = frontmost_target();
+                if current.as_ref().is_some_and(|app| !is_self_target(app))
+                    || start.elapsed() >= Duration::from_millis(380)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
-    } else {
-        tracing::info!("target already frontmost — skip activate (preserve caret)");
     }
-
-    frontmost_app_name()
+    let ready = !cfg!(target_os = "macos") || target_matches(target, current.as_ref());
+    (current.and_then(|app| app.name), ready)
 }
 
 fn insertion_outcome_for_strategy(strategy: InsertStrategy) -> InsertionOutcome {
@@ -473,7 +473,9 @@ fn paste_not_landed_notice() -> String {
 
 /// Notice for an insert that returned an outcome (not an error).
 fn insert_outcome_notice(outcome: &lumen_inject::InsertOutcome) -> Option<String> {
-    if outcome.paste_not_landed {
+    if outcome.strategy == InsertStrategy::None {
+        Some("未插入文字，请检查输入框或剪贴板".into())
+    } else if outcome.paste_not_landed {
         Some(paste_not_landed_notice())
     } else if insertion_outcome_for_strategy(outcome.strategy) == InsertionOutcome::Copied {
         Some(copied_toast_notice())
@@ -1217,6 +1219,7 @@ pub async fn stop_and_transcribe_inner(
             return Err(error);
         }
     };
+    let recorded_samples = capture.samples.len();
     // VAD: drop the silent tail so ASR does not scan dead air (300ms padding
     // kept so the last syllable is never clipped).
     if cfg.vad.enabled && cfg.vad.trim_trailing {
@@ -1293,6 +1296,7 @@ pub async fn stop_and_transcribe_inner(
 
     let preprocess_started = Instant::now();
     let samples_16k = prepare_for_asr(&capture.samples, capture.sample_rate);
+    drop(capture);
     attempt.pipeline_metrics.preprocess_ms = elapsed_ms(preprocess_started);
     let (rms, peak) = session_debug::audio_stats(&samples_16k);
     if let Err(issue) = ensure_audible_capture(rms, peak) {
@@ -1333,13 +1337,12 @@ pub async fn stop_and_transcribe_inner(
         return Err(error.to_string());
     }
 
-    // Clone samples for debug dump (after ASR we still have this).
-    let samples_for_debug = samples_16k.clone();
     schedule_late_context_archive(late_context_archive.take(), app);
 
     let asr_started = Instant::now();
     let mut revision = None;
-    let realtime_final = finish_realtime(state, &mut attempt, &mut revision).await;
+    let realtime_final =
+        finish_realtime(state, &mut attempt, &mut revision, recorded_samples).await;
     let realtime_used = matches!(&realtime_final, Some(Ok(text)) if !text.trim().is_empty());
     let asr_run = if realtime_used {
         // Realtime produced the final transcript during speech; the batch
@@ -1364,7 +1367,7 @@ pub async fn stop_and_transcribe_inner(
             engine_label: label,
         }
     } else {
-        match run_asr(state, engine_kind, &asr_cfg, samples_16k, &mut attempt).await {
+        match run_asr(state, engine_kind, &asr_cfg, &samples_16k, &mut attempt).await {
             Ok(run) => run,
             Err(error) => {
                 attempt.pipeline_metrics.asr_ms = elapsed_ms(asr_started);
@@ -1380,7 +1383,7 @@ pub async fn stop_and_transcribe_inner(
                         frontmost_before_insert: None,
                         sample_rate_capture: sample_rate,
                         num_samples_capture: num_samples,
-                        samples_asr: &samples_for_debug,
+                        samples_asr: &samples_16k,
                         rms,
                         peak,
                         notes: vec!["ASR failed".into()],
@@ -1408,7 +1411,9 @@ pub async fn stop_and_transcribe_inner(
         revision.filter(|r| r.matches(&cfg, &intent) && !enhanced_text.trim().is_empty())
     {
         let start = Instant::now();
-        let answer = worker.finish(&cfg, &enhanced_text).await;
+        let answer = worker
+            .finish_after(&cfg, &enhanced_text, pipeline_started.elapsed())
+            .await;
         attempt.pipeline_metrics.corrector_ms = elapsed_ms(start);
         let run = crate::corrector_svc::run_identity(&cfg, IntentSpec::Default);
         crate::pipeline_attempt::record_correction(&mut attempt, &run, answer)
@@ -1542,22 +1547,21 @@ pub async fn stop_and_transcribe_inner(
             };
             insert_notice = Some(copy_only_fallback_notice(clipboard_copied));
         } else {
-            frontmost_before_insert = restore_target_app_before_insert(app);
-            // Let focus settle after capsule hide; modifiers clear inside inject.
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-
-            if let Some(cur) = frontmost_app_name() {
-                if is_self_app_name(&cur) {
-                    notes.push(format!("frontmost is self before insert: {cur}"));
-                    tracing::warn!(%cur, "frontmost still Lumen — one restore attempt");
-                    if let Some(ref t) = target {
-                        let _ = activate_target(t);
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                }
-            }
-
-            let insertion = if cfg.learning.post_paste_capture {
+            let (current, ready) = prepare_insert(app, target.as_ref()).await;
+            frontmost_before_insert = current;
+            let insertion = if !ready {
+                state
+                    .edit_learning
+                    .clear_pending("dictation_target_changed");
+                notes.push("dictation target changed before insertion".into());
+                crate::inject_cmd::copy_only(&corrected_text)
+                    .await
+                    .map(|_| lumen_inject::InsertOutcome {
+                        strategy: InsertStrategy::CopyOnly,
+                        restored_clipboard: false,
+                        paste_not_landed: false,
+                    })
+            } else if cfg.learning.post_paste_capture {
                 state
                     .edit_learning
                     .insert(
@@ -1574,17 +1578,29 @@ pub async fn stop_and_transcribe_inner(
                         outcome.insertion
                     })
             } else {
-                crate::inject_cmd::insert_with_config(&cfg.inject, &corrected_text).await
+                crate::inject_cmd::insert_with_config(
+                    &cfg.inject,
+                    &corrected_text,
+                    target.as_ref().and_then(|app| app.process_id),
+                )
+                .await
             };
             match insertion {
                 Ok(out) => {
                     insert_strategy = out.strategy;
                     insertion_outcome = insertion_outcome_for_strategy(insert_strategy);
                     did_insert = insertion_outcome == InsertionOutcome::Inserted;
-                    insert_notice = insert_outcome_notice(&out);
-                    if out.paste_not_landed {
-                        let message =
-                            "paste did not reach the focused field after one retry; text left on clipboard";
+                    insert_notice = if ready {
+                        insert_outcome_notice(&out)
+                    } else {
+                        Some("目标应用已切换，已复制到剪贴板".into())
+                    };
+                    if out.paste_not_landed || insert_strategy == InsertStrategy::None {
+                        let message = if out.paste_not_landed {
+                            "paste did not reach the target field; text left on clipboard"
+                        } else {
+                            "automatic insertion blocked by field or clipboard state"
+                        };
                         notes.push(message.into());
                         attempt
                             .pipeline_metrics
@@ -1662,7 +1678,7 @@ pub async fn stop_and_transcribe_inner(
             frontmost_before_insert,
             sample_rate_capture: sample_rate,
             num_samples_capture: num_samples,
-            samples_asr: &samples_for_debug,
+            samples_asr: &samples_16k,
             rms,
             peak,
             notes,
@@ -1915,7 +1931,7 @@ pub async fn retry_session_transcription(
     );
 
     let asr_started = Instant::now();
-    let asr_run = match run_asr(&state, engine_kind, &cfg.asr, samples_16k, &mut attempt).await {
+    let asr_run = match run_asr(&state, engine_kind, &cfg.asr, &samples_16k, &mut attempt).await {
         Ok(run) => run,
         Err(error) => {
             attempt.pipeline_metrics.asr_ms = elapsed_ms(asr_started);
@@ -2087,7 +2103,7 @@ async fn run_asr(
     state: &AppState,
     engine_kind: EngineKind,
     asr_cfg: &AsrServiceConfig,
-    samples_16k: Vec<f32>,
+    samples_16k: &[f32],
     attempt: &mut DictationAttemptRecord,
 ) -> Result<AsrRun, String> {
     let provider = canonical_asr_provider(&asr_cfg.provider);
@@ -2110,8 +2126,7 @@ async fn run_asr(
             }
         }
         let outcome =
-            run_cloud_asr_with_local_hedge(state, provider, &asr_cfg, samples_16k.clone(), attempt)
-                .await;
+            run_cloud_asr_with_local_hedge(state, provider, &asr_cfg, samples_16k, attempt).await;
         // One extra cycle on the missing-key failure: the user may have just
         // answered the keychain prompt (or unlocked the keychain) while the
         // first attempt was failing — re-read once and try once more before
@@ -2137,7 +2152,7 @@ async fn run_asr(
     }
 
     let selected_local_engine = engine_kind_for_provider(provider).unwrap_or(engine_kind);
-    let result = run_local_asr(state, selected_local_engine, samples_16k).await?;
+    let result = run_local_asr(state, selected_local_engine, samples_16k.to_vec()).await?;
     Ok(AsrRun {
         result,
         engine_label: selected_local_engine.as_str().into(),
@@ -2384,6 +2399,7 @@ async fn finish_realtime(
     state: &AppState,
     attempt: &mut DictationAttemptRecord,
     revision: &mut Option<crate::incremental_revision::Revision>,
+    recorded_samples: usize,
 ) -> Option<Result<String, String>> {
     let mut handle = state.realtime.lock().take()?;
     let started_revision = handle.revision.take();
@@ -2392,6 +2408,7 @@ async fn finish_realtime(
     let provider = handle.provider.clone();
     let partial = handle.partial.lock().clone();
     let outcome = match tokio::time::timeout(Duration::from_secs(15), handle.finish()).await {
+        Ok(Ok(result)) if two_pass => result.and_then(|out| out.verify_capture(recorded_samples)),
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("realtime task ended without a result".into()),
         Err(_) => Err("realtime ASR timed out".into()),
@@ -2521,7 +2538,7 @@ async fn run_cloud_asr_with_local_hedge(
     state: &AppState,
     provider: &str,
     asr_cfg: &AsrServiceConfig,
-    samples_16k: Vec<f32>,
+    samples_16k: &[f32],
     attempt: &mut DictationAttemptRecord,
 ) -> Result<AsrRun, String> {
     // A provider that needs a key and still has none fails here with an
@@ -2533,11 +2550,7 @@ async fn run_cloud_asr_with_local_hedge(
     let local_kind = local_hedge_engine_kind(state);
     let configured = Duration::from_secs(asr_cfg.timeout_secs.max(30));
     let deadline = cloud_asr_hedge_deadline(configured, local_kind.is_some());
-    let cloud = transcribe_cloud_asr(provider, asr_cfg, samples_16k.clone());
-    let cloud_outcome = match tokio::time::timeout(deadline, cloud).await {
-        Ok(outcome) => outcome,
-        Err(_) => Err("timeout".into()),
-    };
+    let cloud_outcome = transcribe_cloud_asr(provider, asr_cfg, samples_16k, deadline).await;
     match cloud_outcome {
         Ok(result) => Ok(AsrRun {
             result,
@@ -2558,7 +2571,7 @@ async fn run_cloud_asr_with_local_hedge(
                 error = %error,
                 "cloud ASR timed out or dropped; falling back to local engine"
             );
-            match run_local_asr(state, local_kind, samples_16k).await {
+            match run_local_asr(state, local_kind, samples_16k.to_vec()).await {
                 Ok(result) => {
                     attempt
                         .pipeline_metrics
@@ -2596,15 +2609,95 @@ fn local_hedge_engine_kind(state: &AppState) -> Option<EngineKind> {
     None
 }
 
+// WAV contains a 44-byte header and two bytes per mono sample. Balance
+// requests and prefer a quiet 200 ms window close to the intended split.
+fn recording_ranges(samples: &[f32], max_samples: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while samples.len() - start > max_samples {
+        let remaining = samples.len() - start;
+        let target = start + remaining / remaining.div_ceil(max_samples);
+        let radius = (max_samples / 8).min(8 * 16_000);
+        let left = target - radius;
+        let right = (target + radius).min(start + max_samples);
+        let cut = samples[left..right]
+            .chunks_exact(3200)
+            .enumerate()
+            .map(|(i, frame)| {
+                let center = left + i * 3200 + 1600;
+                let energy = frame.iter().map(|x| x * x).sum::<f32>();
+                (energy, center)
+            })
+            .min_by(|(a, x), (b, y)| {
+                a.total_cmp(b)
+                    .then_with(|| x.abs_diff(target).cmp(&y.abs_diff(target)))
+            })
+            .map_or(target, |(_, center)| center);
+        ranges.push(start..cut);
+        start = cut;
+    }
+    ranges.push(start..samples.len());
+    ranges
+}
+
 async fn transcribe_cloud_asr(
     provider: &str,
     asr_cfg: &AsrServiceConfig,
-    samples_16k: Vec<f32>,
+    samples: &[f32],
+    deadline: Duration,
 ) -> Result<AsrResult, String> {
-    build_cloud_asr_engine(provider, asr_cfg)?
-        .transcribe(AsrRequest::new(samples_16k, 16_000))
-        .await
-        .map_err(|e| e.to_string())
+    let engine = build_cloud_asr_engine(provider, asr_cfg)?;
+    transcribe_recording(provider, engine, samples, deadline).await
+}
+
+async fn transcribe_recording(
+    provider: &str,
+    engine: Arc<dyn AsrEngine>,
+    samples: &[f32],
+    deadline: Duration,
+) -> Result<AsrResult, String> {
+    let request = |audio: &[f32]| {
+        let req = AsrRequest::new(audio.to_vec(), 16_000);
+        let engine = engine.clone();
+        async move {
+            tokio::time::timeout(deadline, engine.transcribe(req))
+                .await
+                .map_err(|_| "timeout".to_owned())?
+                .map_err(|e| e.to_string())
+        }
+    };
+    let limit = engine
+        .max_audio_bytes()
+        .unwrap_or(usize::MAX)
+        .saturating_sub(44)
+        / 2;
+    if provider != "volcengine" || samples.len() <= limit || limit == 0 {
+        return request(samples).await;
+    }
+    // Never return a successful prefix if any later request fails.
+    let ranges = recording_ranges(samples, limit);
+    let mut combined = AsrResult::new(String::new(), AsrEngineId::Other);
+    combined.engine_label = provider.to_owned();
+    for range in ranges {
+        let audio = &samples[range];
+        if audio.iter().all(|x| *x == 0.0) {
+            continue;
+        }
+        let part = request(audio).await?;
+        let text = part.text.trim();
+        if text.is_empty() {
+            return Err("长录音分段识别未返回文本".into());
+        }
+        if !combined.text.is_empty() {
+            combined.text.push(' ');
+        }
+        combined.text.push_str(text);
+        combined.diagnostics = part.diagnostics;
+    }
+    if combined.text.is_empty() {
+        return Err("录音未检测到语音".into());
+    }
+    Ok(combined)
 }
 
 /// OpenAI diarize models are whole-file, multi-speaker transcribers. Every
@@ -3573,6 +3666,10 @@ mod attempt_metric_tests {
             Some("已复制")
         );
         assert_eq!(
+            insert_outcome_notice(&outcome(InsertStrategy::None, false)).as_deref(),
+            Some("未插入文字，请检查输入框或剪贴板")
+        );
+        assert_eq!(
             insert_outcome_notice(&outcome(InsertStrategy::Paste, false)),
             None
         );
@@ -3611,6 +3708,80 @@ mod attempt_metric_tests {
         assert_eq!(generic, "已复制");
         let both_failed = insert_failure_notice("paste failed", false);
         assert!(both_failed.contains("历史记录"));
+    }
+
+    #[tokio::test]
+    async fn segmented_recovery_preserves_order_and_never_returns_partial_success() {
+        struct Engine(bool);
+        #[async_trait::async_trait]
+        impl AsrEngine for Engine {
+            fn id(&self) -> AsrEngineId {
+                AsrEngineId::Other
+            }
+            fn max_audio_bytes(&self) -> Option<usize> {
+                Some(44 + 8)
+            }
+            async fn transcribe(&self, req: AsrRequest) -> Result<AsrResult, lumen_asr::AsrError> {
+                assert_eq!(req.samples.len(), 4);
+                if req.samples[0] == 0.1 {
+                    return Ok(AsrResult::new("first", self.id()));
+                }
+                assert_eq!(req.samples[0], 0.2);
+                if self.0 {
+                    return Err(lumen_asr::AsrError::Inference("second failed".into()));
+                }
+                Ok(AsrResult::new("second", self.id()))
+            }
+        }
+        let samples = [0.1, 0.1, 0.1, 0.1, 0.2, 0.2, 0.2, 0.2];
+        let run = |fail| {
+            transcribe_recording(
+                "volcengine",
+                Arc::new(Engine(fail)),
+                &samples,
+                Duration::from_secs(1),
+            )
+        };
+        assert_eq!(run(false).await.unwrap().text, "first second");
+        assert!(run(true).await.unwrap_err().contains("second failed"));
+    }
+
+    #[test]
+    fn long_recording_splits_at_quiet_frames_and_preserves_every_sample() {
+        let mut audio = vec![0.4; 150_000];
+        audio[68_400..71_600].fill(0.0);
+        let parts = recording_ranges(&audio, 104_000);
+        assert_eq!(parts, vec![0..70_000, 70_000..150_000]);
+        for n in [1, 103_999, 104_000, 104_001, 208_000, 1_200_003] {
+            let parts = recording_ranges(&vec![0.5; n], 104_000);
+            assert_eq!(parts.first().unwrap().start, 0);
+            assert_eq!(parts.last().unwrap().end, n);
+            assert!(parts.windows(2).all(|w| w[0].end == w[1].start));
+            assert!(parts.iter().all(|r| !r.is_empty() && r.len() <= 104_000));
+        }
+    }
+
+    #[test]
+    fn process_identity_wins_over_equal_editor_names() {
+        let app = FrontmostTarget {
+            name: Some("Editor".into()),
+            bundle_id: Some("example.editor".into()),
+            process_id: Some(17),
+        };
+        let other = FrontmostTarget {
+            process_id: Some(18),
+            ..app.clone()
+        };
+        assert!(target_matches(Some(&app), Some(&app)));
+        assert!(!target_matches(Some(&app), Some(&other)));
+        assert!(!target_matches(Some(&app), None));
+        assert!(!target_matches(None, Some(&app)));
+        let fallback = FrontmostTarget {
+            process_id: None,
+            ..app.clone()
+        };
+        assert!(!target_matches(Some(&app), Some(&fallback)));
+        assert!(target_matches(Some(&fallback), Some(&app)));
     }
 
     #[test]

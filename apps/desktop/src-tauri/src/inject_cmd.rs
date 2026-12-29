@@ -127,7 +127,13 @@ pub async fn insert_text(
     })
 }
 
-pub async fn insert_with_config(cfg: &InjectConfig, text: &str) -> Result<InsertOutcome, String> {
+pub async fn insert_with_config(
+    cfg: &InjectConfig,
+    text: &str,
+    target_pid: Option<u32>,
+) -> Result<InsertOutcome, String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = target_pid;
     if text.is_empty() {
         return Ok(InsertOutcome {
             strategy: InsertStrategy::None,
@@ -153,7 +159,10 @@ pub async fn insert_with_config(cfg: &InjectConfig, text: &str) -> Result<Insert
         );
     }
     #[cfg(target_os = "macos")]
-    let injector = TextInjector::new(MacTextInjectorBackend, cfg.to_policy());
+    let injector = TextInjector::new(
+        MacTextInjectorBackend::for_process(target_pid),
+        cfg.to_policy(),
+    );
     #[cfg(target_os = "macos")]
     injector.insert(text).await.map_err(|e| e.to_string())
 }
@@ -197,6 +206,9 @@ pub async fn copy_only(text: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use lumen_inject::TextInjectorBackend;
+        if MacTextInjectorBackend::secure_field_focused() {
+            return Err("secure input field".into());
+        }
         MacTextInjectorBackend
             .copy_only(text)
             .await
