@@ -288,6 +288,17 @@ impl Default for ContextCaptureConfig {
     }
 }
 
+/// Applies only to realtime Volcengine dictation. Existing installations
+/// keep the original resource and never opt into extra model requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolcDictationMode {
+    #[default]
+    Legacy,
+    TwoPass,
+    Incremental,
+}
+
 /// ASR provider selection across local and cloud transcription engines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -316,11 +327,13 @@ pub struct AsrServiceConfig {
     pub language: String,
     /// Realtime (streaming) dictation for providers that support it
     /// (openai_audio / volcengine): audio streams while speaking, the final
-    /// transcript is ready immediately after speech ends, and the LLM
-    /// correction pass is skipped (hotwords bias the recognizer instead).
+    /// transcript is requested after speech ends. Incremental cleanup is
+    /// opt-in for Volcengine two-pass dictation.
     /// Inert for providers without realtime support.
     #[serde(default)]
     pub realtime_enabled: bool,
+    #[serde(default)]
+    pub volc_dictation_mode: VolcDictationMode,
     pub timeout_secs: u64,
     /// Schema version of the ASR key keychain scoping. `0` = pre-scoping
     /// (single `asr-api-key` item shared by every provider) — the loader
@@ -357,6 +370,7 @@ impl Default for AsrServiceConfig {
             volcengine_app_id: String::new(),
             language: String::new(),
             realtime_enabled: false,
+            volc_dictation_mode: VolcDictationMode::Legacy,
             timeout_secs: 120,
             key_slot_version: 0,
             api_key_provider: String::new(),

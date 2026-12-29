@@ -2398,6 +2398,7 @@ function SettingsPanel({
   const [asrModel, setAsrModel] = useState("");
   const [asrApiKey, setAsrApiKey] = useState("");
   const [asrLanguage, setAsrLanguage] = useState("");
+  const [volcMode, setVolcMode] = useState<import("./api").VolcDictationMode>("legacy");
   const [asrRealtime, setAsrRealtime] = useState(false);
   const [asrHasKey, setAsrHasKey] = useState(false);
   const [asrAppId, setAsrAppId] = useState("");
@@ -2582,6 +2583,7 @@ function SettingsPanel({
         setAsrModel(asrC.model);
         setAsrLanguage(asrC.language || "");
         setAsrRealtime(asrC.realtimeEnabled);
+        setVolcMode(asrC.volcDictationMode ?? "legacy");
         setAsrHasKey(asrC.hasApiKey);
         setAsrAppId(asrC.volcengineAppId || "");
         setAsrModels(asrStatus);
@@ -4187,11 +4189,32 @@ function SettingsPanel({
                 实时识别（Realtime）
               </label>
             </div>
-            <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
-              {asrPresets.find((p) => p.id === asrProvider)?.realtime
-                ? "边说边识别，松开按键后立即可插入，并跳过 AI 修正（识别自带标点与热词偏置）。失败自动回退普通批式。"
-                : "当前供应商暂不支持实时识别（支持：OpenAI Audio、火山引擎）。"}
-            </p>
+            {asrProvider === "volcengine" && asrRealtime ? (
+              <>
+                <div className="form-row">
+                  <label className="form-label" htmlFor="volc-mode">实时听写模式</label>
+                  <select id="volc-mode" className="input" disabled={busy} value={volcMode}
+                    onChange={(e) => setVolcMode(e.target.value as typeof volcMode)}>
+                    <option value="legacy">豆包 1.0 · 实时识别</option>
+                    <option value="two_pass">豆包 2.0 · 二遍识别</option>
+                    <option value="incremental">豆包 2.0 · 二遍识别 + 增量 AI 修正</option>
+                  </select>
+                </div>
+                <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
+                  {volcMode === "legacy" ? "普通听写直接使用识别结果。" :
+                    "需开通豆包流式识别 2.0（按时长计费）。说话时显示预览，停顿后重新识别分句。"}
+                  {volcMode === "incremental" &&
+                    " 普通听写会在录音期间将已确认的累计文本发送给当前 AI 修正模型，可能产生多次费用。取消无法撤回已发送的文本。未启用模型或修正超时时保留识别原文。"}
+                  {" 实时连接失败时尝试批式识别。此设置不影响会议录制。"}
+                </p>
+              </>
+            ) : (
+              <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
+                {asrPresets.find((p) => p.id === asrProvider)?.realtime
+                  ? "边说边识别，松开按键后立即可插入，并跳过 AI 修正（识别自带标点与热词偏置）。失败自动回退普通批式。"
+                  : "当前供应商暂不支持实时识别（支持：OpenAI Audio、火山引擎）。"}
+              </p>
+            )}
           </>
         )}
         <div className="actions">
@@ -4217,8 +4240,10 @@ function SettingsPanel({
                     realtimeEnabled: asrRealtime,
                   };
                   if (asrApiKey.trim()) input.apiKey = asrApiKey.trim();
-                  if (asrProvider === "volcengine")
+                  if (asrProvider === "volcengine") {
                     input.volcengineAppId = asrAppId.trim();
+                    input.volcDictationMode = volcMode;
+                  }
                   const s = await api.saveAsrServiceConfig(input);
                   setAsrProvider(s.provider);
                   setSavedAsrProvider(s.provider);
@@ -4227,6 +4252,7 @@ function SettingsPanel({
                   setAsrModel(s.model);
                   setAsrLanguage(s.language);
                   setAsrRealtime(s.realtimeEnabled);
+                  setVolcMode(s.volcDictationMode ?? "legacy");
                   setAsrHasKey(s.hasApiKey);
                   setAsrAppId(s.volcengineAppId || "");
                   setAsrApiKey("");

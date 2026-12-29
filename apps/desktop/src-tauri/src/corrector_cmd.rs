@@ -109,6 +109,7 @@ pub struct AsrServiceStatus {
     pub volcengine_app_id: String,
     pub language: String,
     pub realtime_enabled: bool,
+    pub volc_dictation_mode: crate::config::VolcDictationMode,
     pub timeout_secs: u64,
 }
 
@@ -123,6 +124,7 @@ pub struct AsrServiceInput {
     pub volcengine_app_id: Option<String>,
     pub language: Option<String>,
     pub realtime_enabled: Option<bool>,
+    pub volc_dictation_mode: Option<crate::config::VolcDictationMode>,
     pub timeout_secs: Option<u64>,
 }
 
@@ -142,6 +144,7 @@ pub fn get_asr_service_config(state: State<'_, AppState>) -> Result<AsrServiceSt
         volcengine_app_id: cfg.asr.volcengine_app_id.clone(),
         language: cfg.asr.language.clone(),
         realtime_enabled: cfg.asr.realtime_enabled,
+        volc_dictation_mode: cfg.asr.volc_dictation_mode,
         timeout_secs: cfg.asr.timeout_secs,
     })
 }
@@ -189,6 +192,9 @@ pub fn save_asr_service_config(
     if let Some(v) = input.language {
         guard.asr.language = v;
     }
+    if let Some(mode) = input.volc_dictation_mode {
+        guard.asr.volc_dictation_mode = mode;
+    }
     if let Some(v) = input.realtime_enabled {
         // The toggle is only meaningful for providers with realtime support;
         // enabling it elsewhere is stored but inert (the UI greys it out).
@@ -209,6 +215,7 @@ pub fn save_asr_service_config(
         volcengine_app_id: guard.asr.volcengine_app_id.clone(),
         language: guard.asr.language.clone(),
         realtime_enabled: guard.asr.realtime_enabled,
+        volc_dictation_mode: guard.asr.volc_dictation_mode,
         timeout_secs: guard.asr.timeout_secs,
     };
     drop(guard);

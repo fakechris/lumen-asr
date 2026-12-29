@@ -1,3 +1,4 @@
+export type VolcDictationMode = "legacy" | "two_pass" | "incremental";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AsrStatus,
@@ -264,6 +265,7 @@ export const api = {
       volcengineAppId: string;
       language: string;
       realtimeEnabled: boolean;
+      volcDictationMode: VolcDictationMode;
       timeoutSecs: number;
     }>("get_asr_service_config"),
   saveAsrServiceConfig: (input: {
@@ -275,6 +277,7 @@ export const api = {
     volcengineAppId?: string;
     language?: string;
     realtimeEnabled?: boolean;
+    volcDictationMode?: VolcDictationMode;
     timeoutSecs?: number;
   }) =>
     invoke<{
@@ -286,6 +289,7 @@ export const api = {
       volcengineAppId: string;
       language: string;
       realtimeEnabled: boolean;
+      volcDictationMode: VolcDictationMode;
       timeoutSecs: number;
     }>("save_asr_service_config", { input }),
   correctText: (text: string) =>

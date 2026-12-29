@@ -950,9 +950,8 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         None
     };
     state.audio.start().map_err(|error| {
-        // Capture start failed: the chunked worker spawned above must not
-        // linger waiting for audio that will never arrive.
-        shutdown_chunked(state);
+        // Both workers are created before capture starts.
+        abort_realtime(state);
         cancel_pane_target_discovery();
         state.context.clear_active();
         error.to_string()
@@ -1333,7 +1332,8 @@ pub async fn stop_and_transcribe_inner(
     schedule_late_context_archive(late_context_archive.take(), app);
 
     let asr_started = Instant::now();
-    let realtime_final = finish_realtime(state, &mut attempt).await;
+    let mut revision = None;
+    let realtime_final = finish_realtime(state, &mut attempt, &mut revision).await;
     let realtime_used = matches!(&realtime_final, Some(Ok(text)) if !text.trim().is_empty());
     let asr_run = if realtime_used {
         // Realtime produced the final transcript during speech; the batch
@@ -1350,6 +1350,9 @@ pub async fn stop_and_transcribe_inner(
         let text = guard_realtime_hotword_echo(state, text, &samples_16k).await;
         let mut result = AsrResult::new(text, AsrEngineId::Other);
         result.engine_label = label.clone();
+        if let Some(runtime) = attempt.pipeline_metrics.asr_runtime.clone() {
+            result.diagnostics = runtime;
+        }
         AsrRun {
             result,
             engine_label: label,
@@ -1395,8 +1398,16 @@ pub async fn stop_and_transcribe_inner(
         "ASR result"
     );
 
-    let correction = if realtime_used && matches!(intent, IntentSpec::Default | IntentSpec::Raw) {
-        // Realtime bypasses the corrector for the plain dictation intents —
+    let correction = if let Some(worker) =
+        revision.filter(|r| r.matches(&cfg, &intent) && !enhanced_text.trim().is_empty())
+    {
+        let start = Instant::now();
+        let answer = worker.finish(&cfg, &enhanced_text).await;
+        attempt.pipeline_metrics.corrector_ms = elapsed_ms(start);
+        let run = crate::corrector_svc::run_identity(&cfg, IntentSpec::Default);
+        crate::pipeline_attempt::record_correction(&mut attempt, &run, answer)
+    } else if realtime_used && matches!(intent, IntentSpec::Default | IntentSpec::Raw) {
+        // Without opt-in incremental cleanup, realtime skips correction:
         // the streaming recognizer already emits punctuation/ITN and the
         // settings copy says so (「跳过 AI 修正」). Explicit polish or
         // translate requests still run the model: realtime replaces the ASR
@@ -1993,6 +2004,7 @@ pub fn cancel_recording_inner(state: &AppState) -> Result<(), String> {
         .edit_learning
         .clear_pending("dictation_cancelled_before_insertion");
     cancel_pane_target_discovery();
+    abort_realtime(state);
     if state.audio.is_recording() {
         let _ = state.audio.stop();
     }
@@ -2250,7 +2262,21 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
             "realtime hotwords from personal dictionary"
         );
     }
+    let two_pass = provider == "volcengine"
+        && asr_cfg.volc_dictation_mode != crate::config::VolcDictationMode::Legacy;
+    let revision = if two_pass {
+        state
+            .config
+            .lock()
+            .ok()
+            .map(|cfg| cfg.clone())
+            .and_then(|cfg| crate::incremental_revision::Revision::start(cfg, &peek_ui_intent()))
+    } else {
+        None
+    };
     let config = crate::realtime_asr::RealtimeConfig {
+        two_pass,
+        confirmed: revision.as_ref().map(|r| r.sender()),
         provider: provider.clone(),
         api_key: asr_cfg.api_key.clone(),
         app_id: asr_cfg.volcengine_app_id.clone(),
@@ -2272,7 +2298,8 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
             );
         }) as std::sync::Arc<dyn Fn(&str) + Send + Sync>
     });
-    let handle = crate::realtime_asr::spawn_realtime_run(config, rx, on_partial);
+    let mut handle = crate::realtime_asr::spawn_realtime_run(config, rx, on_partial);
+    handle.revision = revision;
     tracing::info!(provider, "realtime dictation session starting");
     *state.realtime.lock() = Some(handle);
 }
@@ -2349,8 +2376,11 @@ pub(crate) fn shutdown_chunked(state: &AppState) {
 async fn finish_realtime(
     state: &AppState,
     attempt: &mut DictationAttemptRecord,
+    revision: &mut Option<crate::incremental_revision::Revision>,
 ) -> Option<Result<String, String>> {
-    let handle = state.realtime.lock().take()?;
+    let mut handle = state.realtime.lock().take()?;
+    let started_revision = handle.revision.take();
+    let two_pass = handle.two_pass;
     let _ = state.audio.set_live_tap(None);
     let started = Instant::now();
     let provider = handle.provider.clone();
@@ -2364,7 +2394,11 @@ async fn finish_realtime(
     attempt.pipeline_metrics.asr_ms = elapsed;
     attempt.pipeline_metrics.asr_rtf = None;
     let mut runtime = lumen_asr::AsrRuntimeDiagnostics::default();
-    runtime.model = Some(format!("{provider}_realtime"));
+    runtime.model = Some(if two_pass {
+        "volc.seedasr.sauc.duration".into()
+    } else {
+        format!("{provider}_realtime")
+    });
     attempt.pipeline_metrics.asr_runtime = Some(runtime);
     match outcome {
         Ok(out) if !out.text.trim().is_empty() => {
@@ -2375,6 +2409,7 @@ async fn finish_realtime(
                 finish_ms = elapsed,
                 "realtime dictation final transcript"
             );
+            *revision = started_revision;
             Some(Ok(out.text))
         }
         Ok(_) => {
@@ -3660,6 +3695,37 @@ mod attempt_metric_tests {
                 "minimax has no realtime engine"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_detaches_the_realtime_worker_before_audio_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_sensevoice(dir.path(), dir.path().join("sv"));
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.asr.provider = "volcengine".into();
+            cfg.asr.api_key = "test-only".into();
+            cfg.asr.realtime_enabled = true;
+            cfg.asr.volc_dictation_mode = crate::config::VolcDictationMode::Incremental;
+            cfg.corrector.enabled = true;
+            cfg.corrector.provider = "openai_compatible".into();
+            cfg.output.cleanup = "medium".into();
+        }
+        maybe_start_realtime(&state, None);
+        let sender = state
+            .realtime
+            .lock()
+            .as_ref()
+            .unwrap()
+            .revision
+            .as_ref()
+            .unwrap()
+            .sender();
+        cancel_recording_inner(&state).unwrap();
+        assert!(state.realtime.lock().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), sender.closed())
+            .await
+            .unwrap();
     }
 
     #[test]

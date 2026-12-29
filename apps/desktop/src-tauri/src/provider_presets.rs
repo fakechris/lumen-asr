@@ -323,7 +323,7 @@ pub fn asr_presets() -> Vec<AsrProviderPreset> {
         },
         AsrProviderPreset {
             id: "volcengine".into(),
-            label: "火山引擎 ASR（极速版）".into(),
+            label: "火山引擎 / 豆包 ASR".into(),
             kind: "http_batch".into(),
             base_url: "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash".into(),
             default_model: String::new(),
@@ -331,7 +331,7 @@ pub fn asr_presets() -> Vec<AsrProviderPreset> {
             needs_api_key: true,
             status: "wired".into(),
             realtime: true,
-            notes: "同步 HTTP 一句话识别（极速版，资源 volc.bigasr.auc_turbo）。凭据：Access Token 填在 API Key；旧版控制台还需在 App ID 栏填 App ID，新版控制台只需把 APP Key 填进 API Key。".into(),
+            notes: "实时听写支持豆包 1.0 和 2.0。批式识别和实时失败回退需要极速版权限（volc.bigasr.auc_turbo）。凭据：Access Token 填在 API Key；旧版控制台还需在 App ID 栏填 App ID，新版控制台只需把 APP Key 填进 API Key。".into(),
         },
         AsrProviderPreset {
             id: "minimax".into(),

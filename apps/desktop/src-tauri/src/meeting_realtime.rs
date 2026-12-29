@@ -62,6 +62,8 @@ pub(crate) fn build_meeting_realtime_config(state: &AppState) -> Option<Realtime
         language: asr_cfg.language.clone(),
         hotwords,
         model: String::new(),
+        two_pass: false,
+        confirmed: None,
     })
 }
 

@@ -361,7 +361,6 @@ pub(crate) async fn run_corrector_stage(
     )
     .await;
     attempt.pipeline_metrics.corrector_ms = elapsed_ms(corrector_started);
-    let text = result.text.trim().to_string();
     // `sent` means the model adapter was invoked with this projection. A
     // timeout or provider rejection still counts as sent; local preprocessing
     // and model-construction failures do not.
@@ -402,7 +401,21 @@ pub(crate) async fn run_corrector_stage(
         };
     }
     attempt.pipeline_inputs.stage_usages.push(dictionary_usage);
-    let outcome_identity = corrector_outcome_identity(&run, result.model_applied);
+    Ok(record_correction(
+        attempt,
+        &run,
+        CorrectOutcome { result, warnings },
+    ))
+}
+
+pub(crate) fn record_correction(
+    attempt: &mut DictationAttemptRecord,
+    run: &crate::corrector_svc::CorrectorRunIdentity,
+    outcome: CorrectOutcome,
+) -> CorrectionStageOutput {
+    let CorrectOutcome { result, warnings } = outcome;
+    let text = result.text.trim().to_string();
+    let outcome_identity = corrector_outcome_identity(run, result.model_applied);
     let engine = outcome_identity.engine;
     let fallback_reason = outcome_identity.fallback.then(|| {
         result
@@ -458,12 +471,12 @@ pub(crate) async fn run_corrector_stage(
         "corrector result"
     );
 
-    Ok(CorrectionStageOutput {
+    CorrectionStageOutput {
         text,
         engine,
         model_applied: result.model_applied,
         fallback_reason,
-    })
+    }
 }
 
 pub(crate) fn persist_attempt(

@@ -1,7 +1,6 @@
 //! Realtime (streaming) cloud ASR sessions for dictation: audio streams up
-//! while the user speaks, partial transcripts stream back, and the final
-//! text is ready ~immediately after speech ends — no post-stop batch round
-//! trip and no LLM correction pass (hotwords bias the recognizer itself).
+//! while the user speaks. Two-pass dictation can forward confirmed snapshots
+//! for optional cleanup. The final response owns the transcript.
 //!
 //! Two providers today:
 //! - OpenAI Realtime **transcription session** (`gpt-realtime-transcribe`):
@@ -51,9 +50,11 @@ pub struct RealtimeConfig {
     pub base_url: String,
     /// Optional BCP-47 language hint.
     pub language: String,
-    /// Hotwords biasing the recognizer (replaces the LLM correction pass).
+    /// Hotwords biasing the recognizer.
     pub hotwords: Vec<String>,
     pub model: String,
+    pub two_pass: bool,
+    pub confirmed: Option<tokio::sync::watch::Sender<String>>,
 }
 
 impl Default for RealtimeConfig {
@@ -66,6 +67,8 @@ impl Default for RealtimeConfig {
             language: String::new(),
             hotwords: Vec::new(),
             model: String::new(),
+            two_pass: false,
+            confirmed: None,
         }
     }
 }
@@ -335,7 +338,9 @@ impl RealtimeSession {
             commit_sent.load(std::sync::atomic::Ordering::SeqCst) && awaiting.is_empty()
         };
         tokio::spawn(async move {
-            while let Some(frame) = reader.next().await {
+            while let Some(frame) =
+                tokio::select! { frame=reader.next()=>frame, _=tx.closed()=>return }
+            {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -488,18 +493,12 @@ impl RealtimeSession {
         // The config's base_url for volcengine is the batch HTTP endpoint
         // (…/auc/bigmodel/recognize/flash) — useless for WebSocket. Only an
         // explicit wss:// override replaces the default streaming endpoint.
-        let base = match config.base_url.trim() {
-            url if url.starts_with("wss://") => url.to_string(),
-            _ => "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel".to_string(),
-        };
+        let (base, resource) = volc_route(config);
         let mut request = base
             .into_client_request()
             .map_err(|e| format!("url: {e}"))?;
         let headers = request.headers_mut();
-        headers.insert(
-            "X-Api-Resource-Id",
-            "volc.bigasr.sauc.duration".parse().unwrap(),
-        );
+        headers.insert("X-Api-Resource-Id", resource.parse().unwrap());
         headers.insert(
             "X-Api-Request-Id",
             uuid::Uuid::new_v4().to_string().parse().unwrap(),
@@ -531,25 +530,9 @@ impl RealtimeSession {
         let (writer, mut reader) = ws.split();
         let (tx, rx) = mpsc::channel(64);
 
-        let mut request_json = serde_json::json!({
-            "user": { "uid": "lumen-dictation" },
-            "audio": { "format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1 },
-            "request": {
-                "model_name": "bigmodel",
-                "enable_punc": true,
-                "enable_itn": true,
-                "result_type": "full",
-                "enable_ddc": true,
-                "show_utterances": true,
-            }
-        });
-        if !config.hotwords.is_empty() {
-            request_json["request"]["hotwords"] = serde_json::json!(config
-                .hotwords
-                .iter()
-                .map(|w| serde_json::json!({ "word": w }))
-                .collect::<Vec<_>>());
-        }
+        let request_json = volc_payload(config);
+        let confirmed = config.confirmed.clone();
+        let two_pass = config.two_pass;
         let mut writer = writer;
         writer
             .send(Message::Binary(encode_full_request(
@@ -559,7 +542,10 @@ impl RealtimeSession {
             .map_err(|e| format!("full request send: {e}"))?;
 
         tokio::spawn(async move {
-            while let Some(frame) = reader.next().await {
+            let mut finalized = false;
+            while let Some(frame) =
+                tokio::select! { frame=reader.next()=>frame, _=tx.closed()=>return }
+            {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -574,7 +560,6 @@ impl RealtimeSession {
                 let bytes = match frame {
                     Message::Binary(bytes) => bytes,
                     Message::Close(_) => {
-                        let _ = tx.send(RealtimeEvent::Done).await;
                         break;
                     }
                     _ => continue,
@@ -596,10 +581,8 @@ impl RealtimeSession {
                         break;
                     }
                     ServerFrameKind::Result => {
-                        // `result.text` is the cumulative transcript (the
-                        // utterances array stays non-definite until the
-                        // end), so it drives the live partial; the final
-                        // frame's text is the definitive transcript.
+                        // Cumulative previews never become independent turns.
+                        // Only the final frame owns the inserted transcript.
                         let text = parsed
                             .payload
                             .pointer("/result/text")
@@ -607,18 +590,47 @@ impl RealtimeSession {
                             .unwrap_or("")
                             .to_string();
                         if parsed.is_last {
+                            finalized = true;
+                            if two_pass && text.trim().is_empty() {
+                                let _ = tx
+                                    .send(RealtimeEvent::Failed {
+                                        message: "missing two-pass final transcript".into(),
+                                    })
+                                    .await;
+                                return;
+                            }
                             if !text.trim().is_empty() {
                                 let _ = tx.send(RealtimeEvent::Utterance { text }).await;
                             }
                             let _ = tx.send(RealtimeEvent::Done).await;
                             break;
                         } else if !text.trim().is_empty() {
+                            if let Some(sender) = confirmed.as_ref() {
+                                if let Some(prefix) = confirmed_prefix(&parsed.payload) {
+                                    sender.send_if_modified(|old| {
+                                        if old == &prefix {
+                                            false
+                                        } else {
+                                            *old = prefix;
+                                            true
+                                        }
+                                    });
+                                }
+                            }
                             let _ = tx.send(RealtimeEvent::Partial { text }).await;
                         }
                     }
                 }
             }
-            let _ = tx.send(RealtimeEvent::Done).await;
+            if two_pass && !finalized {
+                let _ = tx
+                    .send(RealtimeEvent::Failed {
+                        message: "two-pass stream closed before final response".into(),
+                    })
+                    .await;
+            } else if !finalized {
+                let _ = tx.send(RealtimeEvent::Done).await;
+            }
         });
 
         Ok(RealtimeSession {
@@ -635,6 +647,89 @@ impl RealtimeSession {
 
 const PROTOCOL_VERSION: u8 = 0b0001;
 const HEADER_SIZE: u8 = 0b0001;
+const VOLC_V2: &str = "volc.seedasr.sauc.duration";
+const VOLC_V1: &str = "volc.bigasr.sauc.duration";
+
+fn volc_route(config: &RealtimeConfig) -> (&str, &'static str) {
+    let url = match config.base_url.trim() {
+        #[cfg(test)]
+        custom if custom.starts_with("ws://127.0.0.1:") => custom,
+        custom if custom.starts_with("wss://") => custom,
+        _ if config.two_pass => "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+        _ => "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel",
+    };
+    (url, if config.two_pass { VOLC_V2 } else { VOLC_V1 })
+}
+
+// Bound the hint list conservatively. Do not cut individual names in half.
+fn bounded_hotwords(terms: &[String]) -> Vec<serde_json::Value> {
+    let mut budget = 100;
+    let mut words = vec![];
+    for term in terms {
+        let word = term.trim();
+        let cost = word.chars().count() + 1;
+        if !word.is_empty() && cost <= budget {
+            budget -= cost;
+            words.push(serde_json::json!({"word":word}));
+        }
+    }
+    words
+}
+
+fn volc_payload(config: &RealtimeConfig) -> serde_json::Value {
+    let mut request_json = serde_json::json!({
+        "user": { "uid": "lumen-dictation" },
+        "audio": { "format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1 },
+        "request": {
+            "model_name": "bigmodel",
+            "enable_punc": true,
+            "enable_itn": true,
+            "result_type": "full",
+            "enable_ddc": true,
+            "show_utterances": true,
+        }
+    });
+    if config.two_pass {
+        request_json["request"]["enable_nonstream"] = true.into();
+        let terms = bounded_hotwords(&config.hotwords);
+        if !terms.is_empty() {
+            let context = serde_json::json!({"hotwords":terms}).to_string();
+            request_json["request"]["corpus"] = serde_json::json!({"context":context});
+        }
+    } else if !config.hotwords.is_empty() {
+        request_json["request"]["hotwords"] = serde_json::json!(config
+            .hotwords
+            .iter()
+            .map(|w| serde_json::json!({ "word": w }))
+            .collect::<Vec<_>>());
+    }
+    request_json
+}
+
+// With result_type=full, every update supersedes the previous snapshot.
+// Never append these utterances to the final transcript.
+fn confirmed_prefix(payload: &serde_json::Value) -> Option<String> {
+    let rows = payload.pointer("/result/utterances")?.as_array()?;
+    let mut prefix = String::new();
+    for row in rows {
+        if row.get("definite").and_then(|v| v.as_bool()) != Some(true) {
+            break;
+        }
+        prefix.push_str(row.get("text")?.as_str()?);
+        if prefix.len() > 8192 {
+            return None;
+        }
+    }
+    let prefix = prefix.trim();
+    (!prefix.is_empty()
+        && payload
+            .pointer("/result/text")?
+            .as_str()?
+            .trim_start()
+            .starts_with(prefix))
+    .then(|| prefix.to_owned())
+}
+
 const MSG_FULL_CLIENT: u8 = 0b0001;
 const MSG_AUDIO_ONLY: u8 = 0b0010;
 const MSG_FULL_SERVER: u8 = 0b1001;
@@ -643,7 +738,7 @@ const MSG_ERROR_SERVER: u8 = 0b1011;
 const MSG_LAST_SERVER: u8 = 0b1111;
 const FLAG_SEQ: u8 = 0b0001;
 const FLAG_LAST: u8 = 0b0010;
-const FLAG_GZIP: u8 = 0b0100;
+const FLAG_GZIP: u8 = 0b0001;
 const SERIAL_JSON: u8 = 0b0001;
 const COMPRESSION_NONE: u8 = 0b0000;
 
@@ -759,6 +854,9 @@ fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrame, String> {
     if bytes.len() < offset + payload_size {
         return Err("truncated server frame payload".into());
     }
+    if !matches!(msg_type, MSG_FULL_SERVER | MSG_ERROR_SERVER) {
+        return Err("unexpected server frame type".into());
+    }
     let kind = if msg_type == MSG_ERROR_SERVER || msg_type == MSG_LAST_SERVER {
         ServerFrameKind::Error
     } else {
@@ -767,20 +865,28 @@ fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrame, String> {
     // 0xB error frames prefix the JSON with a length word; parse from the
     // first '{' so both shapes decode.
     let mut payload_bytes = &bytes[offset..offset + payload_size];
-    if kind == ServerFrameKind::Error {
+    if kind == ServerFrameKind::Error && compression == COMPRESSION_NONE {
         if let Some(start) = payload_bytes.iter().position(|b| *b == b'{') {
             payload_bytes = &payload_bytes[start..];
         }
     }
-    let payload: serde_json::Value = if compression == FLAG_GZIP {
-        // Gzip-inflating without a new dependency: reuse flate2 via the
-        // workspace? Keep it simple — the sauc responses we consume are
-        // small; we request no compression. Fail loudly if it ever appears.
-        return Err("gzip server frames are not expected here".into());
-    } else {
-        serde_json::from_slice(payload_bytes)
-            .map_err(|_| "malformed server frame payload".to_string())?
-    };
+    let mut inflated = Vec::new();
+    if compression == FLAG_GZIP {
+        use std::io::Read;
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        flate2::read::GzDecoder::new(payload_bytes)
+            .take(LIMIT + 1)
+            .read_to_end(&mut inflated)
+            .map_err(|_| "invalid gzip response")?;
+        if inflated.len() as u64 > LIMIT {
+            return Err("oversized gzip response".into());
+        }
+        payload_bytes = &inflated;
+    } else if compression != COMPRESSION_NONE {
+        return Err("unsupported server compression".into());
+    }
+    let payload: serde_json::Value = serde_json::from_slice(payload_bytes)
+        .map_err(|_| "malformed server frame payload".to_string())?;
     let error = payload
         .get("error")
         .or_else(|| payload.get("status_message"))
@@ -1158,6 +1264,8 @@ type PartialSink = Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>;
 /// Handle to one live realtime dictation run. The owning task pumps the mic
 /// tap into the session and finishes it on `end`.
 pub struct RealtimeHandle {
+    pub revision: Option<crate::incremental_revision::Revision>,
+    pub two_pass: bool,
     pub provider: String,
     pub started_at: std::time::Instant,
     /// Latest cumulative partial transcript (live preview).
@@ -1187,24 +1295,30 @@ pub fn spawn_realtime_run(
     on_partial: PartialSink,
 ) -> RealtimeHandle {
     let provider = config.provider.clone();
+    let two_pass = config.two_pass;
     let partial = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
     let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
-    let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+    let (mut outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
     let partial_for_task = std::sync::Arc::clone(&partial);
     let collected = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let collected_for_task = std::sync::Arc::clone(&collected);
     let collected_for_merge = std::sync::Arc::clone(&collected_for_task);
     let on_partial = on_partial.clone();
     tokio::spawn(async move {
-        let mut outcome = run_pump(
+        let pump = run_pump(
             config,
             tap,
             end_rx,
             partial_for_task,
             collected_for_task,
             on_partial,
-        )
-        .await;
+        );
+        // A cancelled recording or an expired finish timeout drops the receiver.
+        let mut outcome = tokio::select! {
+            biased;
+            _ = outcome_tx.closed() => return,
+            result = pump => result,
+        };
         if let Ok(res) = outcome.as_mut() {
             // The recognizer finalized some sentences while the user was
             // still speaking (server VAD); merge them ahead of anything the
@@ -1213,7 +1327,7 @@ pub fn spawn_realtime_run(
             if !res.text.trim().is_empty() {
                 parts.push(res.text.trim().to_string());
             }
-            if parts.is_empty() && !res.trailing_partial.trim().is_empty() {
+            if !two_pass && parts.is_empty() && !res.trailing_partial.trim().is_empty() {
                 // Speech stopped mid-utterance: the trailing partial is the
                 // transcript.
                 parts.push(res.trailing_partial.trim().to_string());
@@ -1223,6 +1337,8 @@ pub fn spawn_realtime_run(
         let _ = outcome_tx.send(outcome);
     });
     RealtimeHandle {
+        revision: None,
+        two_pass,
         provider,
         started_at: std::time::Instant::now(),
         partial,
@@ -1243,14 +1359,22 @@ async fn run_pump(
     // thread, so the pump never blocks a Tokio worker on recv_timeout for
     // the length of the recording.
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<lumen_asr::LiveChunk>(64);
-    let bridge = std::thread::spawn(move || {
-        while let Ok(chunk) = tap.recv() {
-            if chunk_tx.blocking_send(chunk).is_err() {
-                break;
+    // On connection failure the capture tap may still be live. Let the
+    // bridge exit independently without blocking a runtime worker on join.
+    std::thread::spawn(move || {
+        while !chunk_tx.is_closed() {
+            match tap.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(chunk) => {
+                    if chunk_tx.blocking_send(chunk).is_err() {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
-    let outcome = run_pump_inner(
+    run_pump_inner(
         config,
         &mut chunk_rx,
         &mut end,
@@ -1258,10 +1382,7 @@ async fn run_pump(
         collected,
         on_partial,
     )
-    .await;
-    drop(chunk_rx);
-    let _ = bridge.join();
-    outcome
+    .await
 }
 
 async fn run_pump_inner(
@@ -1283,6 +1404,7 @@ async fn run_pump_inner(
     let chunk_bytes = (target_rate as usize / 10) * 2;
     let mut input_rate = 44_100u32;
 
+    let mut draining = false;
     loop {
         tokio::select! {
             chunk = chunk_rx.recv() => match chunk {
@@ -1306,7 +1428,12 @@ async fn run_pump_inner(
                 }
                 None => break, // capture stopped (tap dropped)
             },
-            _ = &mut *end => break,
+            signal = &mut *end, if !draining => {
+                if signal.is_err() { return Err("dictation cancelled".into()); }
+                // finish_realtime detaches the live tap before signalling.
+                // Wait for queued audio, including the last syllable.
+                draining = true;
+            },
         }
         // Server VAD finalizes sentences mid-speech: keep them.
         while let Ok(event) = session.events.try_recv() {
@@ -1882,5 +2009,180 @@ mod meeting_pump_tests {
         assert!((drift + 0.5).abs() < 1e-6, "{drift}");
         // No audio ever → no drift estimate.
         assert!(MeetingSampleClock::new().drift_seconds().is_none());
+    }
+}
+
+#[cfg(test)]
+mod two_pass_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    fn config() -> RealtimeConfig {
+        RealtimeConfig {
+            provider: "volcengine".into(),
+            api_key: "test-only".into(),
+            two_pass: true,
+            hotwords: vec!["蓝星".into(), "Mira".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn version_routes_and_hotwords_are_separate() {
+        let mut cfg = config();
+        let (url, id) = volc_route(&cfg);
+        assert!(url.ends_with("/bigmodel_async"));
+        assert_eq!(id, "volc.seedasr.sauc.duration");
+        let body = volc_payload(&cfg);
+        assert_eq!(body["request"]["enable_nonstream"], true);
+        let corpus: serde_json::Value =
+            serde_json::from_str(body["request"]["corpus"]["context"].as_str().unwrap()).unwrap();
+        assert_eq!(corpus["hotwords"][1]["word"], "Mira");
+        assert!(body["request"].get("hotwords").is_none());
+        cfg.two_pass = false;
+        assert!(volc_route(&cfg).0.ends_with("/bigmodel"));
+        assert_eq!(volc_route(&cfg).1, "volc.bigasr.sauc.duration");
+        assert!(volc_payload(&cfg)["request"]
+            .get("enable_nonstream")
+            .is_none());
+        assert_eq!(volc_payload(&cfg)["request"]["hotwords"][0]["word"], "蓝星");
+    }
+
+    fn preview() -> serde_json::Value {
+        json!({"result":{"text":"明天开会。先别发","utterances":[
+            {"text":"明天开会。","definite":true},
+            {"text":"先别发","definite":false}
+        ]}})
+    }
+
+    #[test]
+    fn stop_at_first_unstable_sentence_and_reject_outdated_segments() {
+        let mut data = preview();
+        assert_eq!(confirmed_prefix(&data).as_deref(), Some("明天开会。"));
+        data["result"]["utterances"][0]["definite"] = false.into();
+        data["result"]["utterances"][1]["definite"] = true.into();
+        assert!(confirmed_prefix(&data).is_none());
+        data = preview();
+        data["result"]["text"] = "后天开会。".into();
+        assert!(confirmed_prefix(&data).is_none());
+    }
+
+    fn response(payload: serde_json::Value, last: bool) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(payload.to_string().as_bytes()).unwrap();
+        let body = encoder.finish().unwrap();
+        let mut bytes = vec![0x11, if last { 0x93 } else { 0x91 }, 0x11, 0];
+        bytes.extend_from_slice(&(if last { -3i32 } else { 2i32 }).to_be_bytes());
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn compressed_replies_are_bounded_and_fail_closed() {
+        let mut frame = response(preview(), false);
+        assert_eq!(decode_server_frame(&frame).unwrap().payload, preview());
+        frame[12] = 0;
+        assert!(decode_server_frame(&frame).is_err());
+        assert!(decode_server_frame(&response(json!("x".repeat(4 * 1024 * 1024)), true)).is_err());
+    }
+
+    async fn replay(close_early: bool) -> Result<RealtimeOutcome, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.base_url = format!(
+            "ws://{}/api/v3/sauc/bigmodel_async",
+            listener.local_addr().unwrap()
+        );
+        let (tx, mut rx) = tokio::sync::watch::channel(String::new());
+        cfg.confirmed = Some(tx);
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(conn, |r: &Request, res: Response| {
+                assert_eq!(r.headers()["X-Api-Resource-Id"], VOLC_V2);
+                assert_eq!(r.headers()["X-Api-Key"], "test-only");
+                Ok(res)
+            })
+            .await
+            .unwrap();
+            let first = ws.next().await.unwrap().unwrap().into_data();
+            let init: serde_json::Value = serde_json::from_slice(&first[8..]).unwrap();
+            assert_eq!(init["request"]["enable_nonstream"], true);
+            for _ in 0..2 {
+                ws.send(Message::Binary(response(preview(), false)))
+                    .await
+                    .unwrap();
+            }
+            let mut audio = 0;
+            loop {
+                let frame = ws.next().await.unwrap().unwrap().into_data();
+                if frame[1] & FLAG_LAST != 0 {
+                    break;
+                }
+                audio += frame.len() - 12;
+            }
+            assert_eq!(audio, 2 * 4813, "the queued tail must be sent before EOS");
+            if close_early {
+                ws.close(None).await.unwrap();
+            } else {
+                ws.send(Message::Binary(response(
+                    json!({"result":{"text":"改到后天开会。"}}),
+                    true,
+                )))
+                .await
+                .unwrap();
+            }
+        });
+        let (tap, chunks) = lumen_asr::live_tap();
+        let run = spawn_realtime_run(cfg, chunks, None);
+        tokio::time::timeout(Duration::from_secs(3), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*rx.borrow_and_update(), "明天开会。");
+        tap.send(lumen_asr::LiveChunk {
+            sample_rate: 16000,
+            samples: vec![0.25; 4813],
+        })
+        .unwrap();
+        drop(tap);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), run.finish())
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+        outcome
+    }
+
+    #[tokio::test]
+    async fn cancel_during_handshake_closes_connection_with_tap_still_live() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.base_url = format!("ws://{}/", listener.local_addr().unwrap());
+        let (tap, chunks) = lumen_asr::live_tap();
+        let run = spawn_realtime_run(cfg, chunks, None);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            drop(run);
+            let mut rest = Vec::new();
+            socket.read_to_end(&mut rest).await.unwrap();
+        })
+        .await
+        .unwrap();
+        drop(tap);
+    }
+
+    #[tokio::test]
+    async fn two_pass_final_supersedes_repeated_previews() {
+        assert_eq!(replay(false).await.unwrap().text, "改到后天开会。");
+    }
+    #[tokio::test]
+    async fn disconnect_never_promotes_a_partial() {
+        assert!(replay(true).await.is_err());
     }
 }
