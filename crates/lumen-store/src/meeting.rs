@@ -100,6 +100,98 @@ impl Store {
         Ok(())
     }
 
+    pub fn recording_root(&self, id: Uuid) -> Result<Uuid> {
+        let root: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT root FROM meeting_parts WHERE part=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match root {
+            Some(value) => Uuid::parse_str(&value)?,
+            None => id,
+        })
+    }
+
+    pub fn recording_parts(&self, id: Uuid) -> Result<Vec<Meeting>> {
+        let root = self.recording_root(id)?;
+        let mut parts = vec![self
+            .get_meeting(root)?
+            .ok_or_else(|| anyhow::anyhow!("meeting not found"))?];
+        let mut stmt=self.conn.prepare("SELECT m.id,created_at,title,audio_path,duration_seconds,status,language,failure_reason,notes,system_audio_path FROM meetings m JOIN meeting_parts p ON p.part=m.id WHERE root=?1 ORDER BY position")?;
+        for row in stmt.query_map([root.to_string()], map_meeting)? {
+            parts.push(row?);
+        }
+        Ok(parts)
+    }
+
+    pub fn continue_recording(&self, id: Uuid, meeting: &mut Meeting) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let parts = self.recording_parts(id)?;
+        anyhow::ensure!(
+            parts[0].status == MeetingStatus::Ready
+                && parts
+                    .iter()
+                    .all(|m| matches!(m.status, MeetingStatus::Ready | MeetingStatus::Failed)),
+            "请等待会议处理完成"
+        );
+        meeting.title = parts[0].title.clone();
+        self.create_meeting(meeting)?;
+        tx.execute("INSERT INTO meeting_parts(part,root,position) SELECT ?1,?2,COALESCE(MAX(position),0)+1 FROM meeting_parts WHERE root=?2", params![meeting.id.to_string(),parts[0].id.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_recording_group(&self, id: Uuid) -> Result<Vec<Meeting>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if self.get_meeting(id)?.is_none() {
+            return Ok(vec![]);
+        }
+        let parts = self.recording_parts(id)?;
+        anyhow::ensure!(
+            parts
+                .iter()
+                .all(|m| matches!(m.status, MeetingStatus::Ready | MeetingStatus::Failed)),
+            "请等待录制或处理结束"
+        );
+        for part in parts.iter().rev() {
+            self.delete_meeting(part.id)?;
+        }
+        tx.commit()?;
+        Ok(parts)
+    }
+
+    /// List one entry per meeting while keeping recovery queries per recording.
+    pub fn recording_library(
+        &self,
+        status: Option<MeetingStatus>,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Meeting>> {
+        let mut stmt=self.conn.prepare("WITH library AS (
+          SELECT m.*, COALESCE(p.root,m.id) AS group_id,
+          MAX(created_at) OVER (PARTITION BY COALESCE(p.root,m.id)) AS latest,
+          ROW_NUMBER() OVER (PARTITION BY COALESCE(p.root,m.id) ORDER BY
+            CASE WHEN status NOT IN ('failed','ready') THEN 0 WHEN p.root IS NULL THEN 1 ELSE 2 END,
+            p.position DESC) AS priority
+          FROM meetings m LEFT JOIN meeting_parts p ON p.part=m.id
+        )
+        SELECT id,created_at,title,audio_path,duration_seconds,status,language,failure_reason,notes,system_audio_path
+        FROM library WHERE priority=1 AND (?1 IS NULL OR status=?1) AND (?2 IS NULL OR instr(title,?2)>0)
+        ORDER BY latest DESC LIMIT ?3")?;
+        let rows = stmt.query_map(
+            params![
+                status.map(|s| s.as_str()),
+                query.map(str::trim).filter(|s| !s.is_empty()),
+                limit
+            ],
+            map_meeting,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Update only the lifecycle status of a meeting. Returns `true` if a row
     /// was updated.
     ///
@@ -227,8 +319,8 @@ impl Store {
         let trimmed = title.trim();
         let value = (!trimmed.is_empty()).then_some(trimmed);
         let changed = self.conn.execute(
-            "UPDATE meetings SET title=?2 WHERE id=?1",
-            params![id.to_string(), value],
+            "UPDATE meetings SET title=?2 WHERE id=?1 OR id IN (SELECT part FROM meeting_parts WHERE root=?1)",
+            params![self.recording_root(id)?.to_string(), value],
         )?;
         Ok(changed > 0)
     }
@@ -1151,6 +1243,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn continued_recordings_survive_restart_and_retry() {
+        let (dir, store) = open_store();
+        let mut first = Meeting::new();
+        first.status = MeetingStatus::Ready;
+        first.notes = "firstmarker".into();
+        first.audio_path = Some("first.wav".into());
+        store.create_meeting(&first).unwrap();
+        let mut second = Meeting::new();
+        second.notes = "secondmarker".into();
+        store.continue_recording(first.id, &mut second).unwrap();
+        assert!(store
+            .continue_recording(first.id, &mut Meeting::new())
+            .is_err());
+        drop(store);
+        let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
+        assert_eq!(
+            store
+                .list_meetings_by_status(MeetingStatus::Recording)
+                .unwrap()[0]
+                .id,
+            second.id
+        );
+        for status in [
+            MeetingStatus::Failed,
+            MeetingStatus::Processing,
+            MeetingStatus::Ready,
+        ] {
+            store.update_meeting_status(second.id, status).unwrap();
+            let parts = store.recording_parts(second.id).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].audio_path, first.audio_path);
+            assert_eq!(parts[0].notes, first.notes);
+            assert_eq!(store.recording_library(None, None, 20).unwrap().len(), 1);
+        }
+        assert_eq!(
+            store.recording_library(None, None, 20).unwrap()[0].id,
+            first.id
+        );
+        store.set_meeting_title(second.id, "updated").unwrap();
+        assert_eq!(
+            store
+                .get_meeting(first.id)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("updated")
+        );
+        for marker in ["firstmarker", "secondmarker"] {
+            assert_eq!(store.search_meetings(None, marker, 10).unwrap().len(), 1);
+        }
+        assert_eq!(store.delete_recording_group(second.id).unwrap().len(), 2);
+        assert!(store.list_meetings(20).unwrap().is_empty());
     }
 
     #[test]

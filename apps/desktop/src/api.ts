@@ -547,6 +547,8 @@ export const api = {
   resumeMeetingRecording: () => invoke<void>("resume_meeting_recording"),
 
   /** List meetings newest first, optionally filtered by status token / title query. */
+  recordingParts: (meetingId: string) => invoke<Meeting[]>("recording_parts", { meetingId }),
+  continueMeeting: (meetingId: string) => invoke<string>("continue_meeting", { meetingId }),
   listMeetings: (opts?: {
     status?: MeetingStatus;
     query?: string;

@@ -884,7 +884,31 @@ pub fn start_meeting_recording(
     state: State<'_, AppState>,
     title: Option<String>,
 ) -> Result<String, String> {
-    start_meeting_recording_with_targets(app, state, title, None)
+    start_meeting_recording_with_targets(app, state, title, None, None)
+}
+
+#[tauri::command]
+pub fn continue_meeting(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> Result<String, String> {
+    start_meeting_recording_with_targets(
+        app,
+        state,
+        None,
+        None,
+        Some(parse_id(&meeting_id, "meeting")?),
+    )
+}
+
+#[tauri::command]
+pub fn recording_parts(
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> Result<Vec<Meeting>, String> {
+    let id = parse_id(&meeting_id, "meeting")?;
+    with_store(&state, |s| s.recording_parts(id).map_err(|e| e.to_string()))
 }
 
 /// Internal start path used by the detection flow after the backend has
@@ -896,6 +920,7 @@ fn start_meeting_recording_with_targets(
     state: State<'_, AppState>,
     title: Option<String>,
     system_audio_bundle_ids: Option<Vec<String>>,
+    continuation: Option<Uuid>,
 ) -> Result<String, String> {
     // Hold this guard through the whole start. The matching stop command uses
     // the same guard, so no stop/start pair can overlap while operating on the
@@ -917,6 +942,11 @@ fn start_meeting_recording_with_targets(
     });
     let meeting_id = meeting.id;
     if let Err(e) = with_store(&state, |s| {
+        if let Some(id) = continuation {
+            return s
+                .continue_recording(id, &mut meeting)
+                .map_err(|e| e.to_string());
+        }
         s.create_meeting(&meeting).map_err(|e| e.to_string())
     }) {
         state.capture.force_idle();
@@ -1199,7 +1229,7 @@ fn start_meeting_recording_with_targets(
         .lock()
         .map(|cfg| (cfg.meeting.calendar_link, cfg.meeting.calendar_end_reminder))
         .unwrap_or((true, true));
-    if calendar_link_enabled {
+    if calendar_link_enabled && continuation.is_none() {
         spawn_calendar_link(app.clone(), meeting_id, calendar_end_reminder);
     }
 
@@ -1842,6 +1872,7 @@ pub fn accept_meeting_detection(
         state.clone(),
         None,
         Some(system_targets),
+        None,
     ) {
         Ok(id) => {
             // Remember which meeting this detection started so the
@@ -3312,7 +3343,7 @@ pub fn list_meetings(
     let status = status.as_deref().and_then(parse_status_filter);
     let limit = limit.unwrap_or(200);
     with_store(&state, |s| {
-        s.list_meetings_filtered(status, query.as_deref(), limit)
+        s.recording_library(status, query.as_deref(), limit)
             .map_err(|e| e.to_string())
     })
 }
@@ -3332,6 +3363,7 @@ pub fn search_meetings(
     let status = status.as_deref().and_then(parse_status_filter);
     let limit = limit.unwrap_or(200);
     with_store(&state, |s| {
+        // Each hit opens the exact recording that contained the match.
         s.search_meetings(status, &query, limit)
             .map_err(|e| e.to_string())
     })
@@ -3691,27 +3723,34 @@ pub async fn delete_meeting(
     // Fetch both source paths and delete the row in one SQLite transaction.
     // The outer operation lock keeps trim's file preparation/DB swap/cleanup
     // from interleaving with the subsequent best-effort file removal.
-    let deleted_paths = with_store(&state, |s| {
-        s.delete_meeting_with_audio_paths(id)
-            .map_err(|e| e.to_string())
+    let parts = with_store(&state, |s| {
+        s.delete_recording_group(id).map_err(|e| e.to_string())
     })?;
-    let Some((audio_path, system_audio_path)) = deleted_paths else {
+    if parts.is_empty() {
         return Ok(false);
-    };
-    crate::meeting_journal::remove_journal(&default_data_dir().join("meetings"), &id.to_string());
-    if let Some(mic) = audio_path.as_deref() {
-        match owned_meeting_wav(mic) {
-            Ok(owned) => remove_mic_audio_artifacts(&owned),
-            Err(error) => {
-                tracing::warn!(path = %mic, %error, "skipping unowned meeting audio on delete")
+    }
+    for part in parts {
+        let id = part.id;
+        let audio_path = part.audio_path;
+        let system_audio_path = part.system_audio_path;
+        crate::meeting_journal::remove_journal(
+            &default_data_dir().join("meetings"),
+            &id.to_string(),
+        );
+        if let Some(mic) = audio_path.as_deref() {
+            match owned_meeting_wav(mic) {
+                Ok(owned) => remove_mic_audio_artifacts(&owned),
+                Err(error) => {
+                    tracing::warn!(path = %mic, %error, "skipping unowned meeting audio on delete")
+                }
             }
         }
-    }
-    if let Some(system) = system_audio_path.as_deref() {
-        match owned_meeting_wav(system) {
-            Ok(owned) => remove_audio_file(&owned),
-            Err(error) => {
-                tracing::warn!(path = %system, %error, "skipping unowned system audio on delete")
+        if let Some(system) = system_audio_path.as_deref() {
+            match owned_meeting_wav(system) {
+                Ok(owned) => remove_audio_file(&owned),
+                Err(error) => {
+                    tracing::warn!(path = %system, %error, "skipping unowned system audio on delete")
+                }
             }
         }
     }
@@ -4663,7 +4702,42 @@ pub fn export_meeting(
         s.get_meeting_detail(id).map_err(|e| e.to_string())
     })?
     .ok_or_else(|| "meeting not found".to_string())?;
-    render_export(&detail, preset).map_err(|e| e.to_string())
+    export_recordings(&state, &detail, preset)
+}
+
+fn export_recordings(
+    state: &State<'_, AppState>,
+    detail: &lumen_core::MeetingDetail,
+    preset: ExportPreset,
+) -> Result<ExportOutput, String> {
+    let mut out = render_export(detail, preset).map_err(|e| e.to_string())?;
+    if matches!(preset, ExportPreset::MinutesMd | ExportPreset::TranscriptMd) {
+        with_store(state, |s| {
+            let parts = s
+                .recording_parts(detail.meeting.id)
+                .map_err(|e| e.to_string())?;
+            if parts.len() > 1 {
+                let mut sections = Vec::new();
+                for (index, m) in parts.iter().enumerate() {
+                    let d = s
+                        .get_meeting_detail(m.id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("meeting not found")?;
+                    let section = render_export(&d, preset).map_err(|e| e.to_string())?;
+                    sections.push(format!(
+                        "# 第 {} 段 · {} · {}\n\n{}",
+                        index + 1,
+                        m.created_at,
+                        m.status.as_str(),
+                        section.content
+                    ));
+                }
+                out.content = sections.join("\n\n---\n\n");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(out)
 }
 
 /// Export a meeting's recording audio into MP3, OGG (Vorbis), or WAV.
@@ -4821,17 +4895,75 @@ pub fn export_meeting_file(
 
     let title_stem = sanitize_export_filename(detail.meeting.title.as_deref().unwrap_or(""));
 
+    if target == "parts" {
+        let parts = with_store(&state, |s| {
+            let parts = s.recording_parts(id).map_err(|e| e.to_string())?;
+            parts
+                .iter()
+                .map(|m| {
+                    s.get_meeting_detail(m.id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "meeting not found".to_string())
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })?;
+        let filename = format!("{} - {}", title_stem, Uuid::new_v4());
+        let dir = get_download_dir().join(&filename);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(|e| e.to_string())?;
+        let write_parts = || -> Result<(), String> {
+            for (i, d) in parts.iter().enumerate() {
+                let prefix = format!("{:03}", i + 1);
+                for preset in [
+                    ExportPreset::MinutesMd,
+                    ExportPreset::TranscriptMd,
+                    ExportPreset::DataJson,
+                    ExportPreset::SubtitlesSrt,
+                ] {
+                    let out = render_export(d, preset).map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join(format!("{prefix}-{}", out.filename)), out.content)
+                        .map_err(|e| e.to_string())?;
+                }
+                for (name, path) in [
+                    ("mic", &d.meeting.audio_path),
+                    ("system", &d.meeting.system_audio_path),
+                ] {
+                    if let Some(stored) = path {
+                        let source = owned_meeting_wav(stored)?;
+                        let ext = crate::audio_convert::audio_extension(&source);
+                        std::fs::copy(source, dir.join(format!("{prefix}-{name}.{ext}")))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = write_parts() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        let _ = crate::commands::reveal_in_file_manager(&dir);
+        return Ok(ExportFileResult {
+            filename,
+            path: dir.display().to_string(),
+        });
+    }
+
     let (base_filename, bytes) = match target.as_str() {
         "minutes_md" | "minutes" => {
-            let out = render_export(&detail, ExportPreset::MinutesMd).map_err(|e| e.to_string())?;
+            let out = export_recordings(&state, &detail, ExportPreset::MinutesMd)?;
             (
                 format!("{title_stem} - 会议纪要.md"),
                 out.content.into_bytes(),
             )
         }
         "transcript_md" | "transcript" => {
-            let out =
-                render_export(&detail, ExportPreset::TranscriptMd).map_err(|e| e.to_string())?;
+            let out = export_recordings(&state, &detail, ExportPreset::TranscriptMd)?;
             (
                 format!("{title_stem} - 完整逐字稿.md"),
                 out.content.into_bytes(),

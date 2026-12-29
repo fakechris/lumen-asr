@@ -249,6 +249,8 @@ export function MeetingPanel({
   if (selectedId) {
     return (
       <MeetingDetailView
+        key={selectedId}
+        onPart={openFromLibrary}
         meetingId={selectedId}
         initialSeekSeconds={openSeek}
         onBack={() => setSelectedId(null)}
@@ -811,8 +813,8 @@ function MeetingLibrary({
 
       {pendingDelete && (
         <ConfirmDialog
-          title="删除会议？"
-          message={`「${meetingTitle(pendingDelete)}」将被永久删除，包括逐字稿、说话人、纪要与录音文件。此操作不可撤销。`}
+          title="永久删除整场会议及所有分段？"
+          message={`「${meetingTitle(pendingDelete)}」将被永久删除，包括所有续录段的逐字稿、说话人、纪要与录音文件。此操作不可撤销。`}
           confirmLabel="删除"
           busy={deleting}
           onConfirm={() => void confirmDelete()}
@@ -2800,6 +2802,7 @@ function MeetingTrimDialog({
 // more 纪要/逐字稿 tab toggle. A "查看完整纪要" entry still opens the full minutes.
 
 function MeetingDetailView({
+  onPart,
   meetingId,
   initialSeekSeconds,
   onBack,
@@ -2809,6 +2812,7 @@ function MeetingDetailView({
   models,
 }: {
   meetingId: string;
+  onPart: (id: string) => void;
   /** Scroll the transcript to (and park the player at) this many seconds
    * once the meeting has loaded — a 问会议 citation open. */
   initialSeekSeconds?: number | null;
@@ -3245,29 +3249,30 @@ function MeetingDetailView({
             </button>
             {exportOpen && (
               <div className="meeting-export-menu" role="menu">
+                <button type="button" onClick={() => void doExportFile("parts")}>全部分段、字幕与原始音轨</button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("minutes_md")}
                 >
-                  会议纪要.md
+                  会议纪要.md（全段）
                 </button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("transcript_md")}
                 >
-                  完整逐字稿.md
+                  完整逐字稿.md（全段）
                 </button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("subtitles_srt")}
                 >
-                  字幕.srt
+                  字幕.srt（本段）
                 </button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("data_json")}
                 >
-                  会议数据.json
+                  会议数据.json（本段）
                 </button>
                 {detail?.meeting.audio_path && (
                   <>
@@ -3276,19 +3281,19 @@ function MeetingDetailView({
                       type="button"
                       onClick={() => void doExportFile("mp3")}
                     >
-                      录音音频.mp3
+                      录音音频.mp3（本段）
                     </button>
                     <button
                       type="button"
                       onClick={() => void doExportFile("ogg")}
                     >
-                      录音音频.ogg
+                      录音音频.ogg（本段）
                     </button>
                     <button
                       type="button"
                       onClick={() => void doExportFile("wav")}
                     >
-                      录音音频.wav
+                      录音音频.wav（本段）
                     </button>
                   </>
                 )}
@@ -3297,6 +3302,7 @@ function MeetingDetailView({
           </div>
         </div>
       </header>
+      {meeting && <RecordingParts meeting={meeting} open={onPart} onError={onError} />}
 
       {loading && !detail ? (
         <div className="card meeting-empty">
@@ -4760,5 +4766,54 @@ function MeetingAudioBar({
       />
       <span className="meeting-audio-time">{formatClock(total)}</span>
     </div>
+  );
+}
+
+function RecordingParts({ meeting, open, onError }: {
+  meeting: Meeting;
+  open: (id: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [parts, setParts] = useState<Meeting[]>([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    function refreshParts() { void api.recordingParts(meeting.id).then(rows => {
+      if (!active) return;
+      setParts(rows);
+      if (rows.some(p => p.id !== meeting.id && !["ready","failed"].includes(p.status))) {
+        timer = window.setTimeout(refreshParts, 2500);
+      }
+    }).catch(error => { if (active) onError(String(error)); });
+    }
+    refreshParts();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [meeting.id, meeting.status, onError]);
+  const canContinue = parts[0]?.status === "ready" &&
+    parts.every(part => part.status === "ready" || part.status === "failed");
+  if (!canContinue && parts.length < 2) return null;
+  return (
+    <nav aria-label="录音分段" style={{ display: "flex", gap: 8, overflowX: "auto", flexShrink: 0, padding: "4px 16px", alignItems: "center", whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => {
+        const previous = parts[i - 1];
+        const gap = previous?.duration_seconds == null ? null :
+          Math.max(0, (Date.parse(part.created_at) - Date.parse(previous.created_at)) / 1000 - previous.duration_seconds);
+        return <span key={part.id}>
+          {previous && <span className="muted-text">{gap === null ? "间隔未知" : "间隔约 " + formatDuration(gap)} · </span>}
+          <button type="button" className="btn ghost small" disabled={part.id === meeting.id || busy}
+            aria-current={part.id === meeting.id} onClick={() => open(part.id)}>
+            第 {i + 1} 段 · {formatDuration(part.duration_seconds)}
+            {part.status !== "ready" && <StatusBadge status={part.status} />}
+          </button>
+        </span>;
+      })}
+      {canContinue && <button type="button" className="btn small" disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try { open(await api.continueMeeting(meeting.id)); }
+          catch (error) { onError(String(error)); setBusy(false); }
+        }}>继续录音</button>}
+    </nav>
   );
 }

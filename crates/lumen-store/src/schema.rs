@@ -688,6 +688,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     let transaction = conn.unchecked_transaction()?;
+    transaction.execute_batch("CREATE TABLE IF NOT EXISTS meeting_parts(
+        part TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+        root TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, UNIQUE(root,position), CHECK(root<>part)
+    )")?;
     transaction.execute_batch(MEETING_SEARCH_SCHEMA_V20)?;
     if !has_v20 {
         transaction.execute_batch(MEETING_SEARCH_BACKFILL_V20)?;

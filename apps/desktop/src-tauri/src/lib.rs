@@ -863,6 +863,8 @@ pub fn run() {
             meeting_cmd::process_meeting_now,
             meeting_cmd::import_meeting_file,
             meeting_cmd::list_meetings,
+            meeting_cmd::continue_meeting,
+            meeting_cmd::recording_parts,
             meeting_cmd::search_meetings,
             meeting_cmd::ask_meetings,
             meeting_cmd::get_meeting_detail,
