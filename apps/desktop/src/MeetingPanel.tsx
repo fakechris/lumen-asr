@@ -10,6 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { LiveQuestions } from "./LiveQuestions";
 import { api } from "./api";
 import {
   useMeetingModels,
@@ -1253,7 +1254,7 @@ function RecordingBar({
           </button>
         </span>
       </div>
-      <LiveTranscript meetingId={meetingId} models={models} onError={onError} />
+      <LiveTranscript key={meetingId} seconds={seconds} meetingId={meetingId} models={models} onError={onError} />
     </div>
   );
 }
@@ -1435,10 +1436,12 @@ function liveSpeakerIdentity(
 }
 
 function LiveTranscript({
+  seconds,
   meetingId,
   models,
   onError,
 }: {
+  seconds: number;
   meetingId: string;
   models: MeetingModels;
   onError: (e: string | null) => void;
@@ -1817,6 +1820,12 @@ function LiveTranscript({
           点行尾「标注」可记录谁在说 · 停止后生成带说话人最终稿
         </span>
       </div>
+      <LiveQuestions lines={ordered} meetingId={meetingId} seconds={seconds} clock={formatClock}
+        speaker={id => {
+          const line = segments.get(id)!;
+          const boundary = boundaryForLine(annotations, line);
+          return boundary?.unassigned ? "未指定" : boundary?.display_name || line.speaker?.displayName || LIVE_TRACK_LABEL[line.track];
+        }} />
       {(Object.entries(degraded) as ["mic" | "system", { lostSeconds: number }][]).map(
         ([track, info]) => (
           <p key={track} className="muted-text meeting-live-note" role="status">
@@ -1877,7 +1886,7 @@ function LiveTranscript({
                 spkColor != null && (namedBoundary != null || voiceprint != null);
               return (
                 <p
-                  key={seg.segmentId}
+                  id={"live-" + seg.segmentId} key={seg.segmentId}
                   className={
                     seg.isFinal ? "meeting-live-final" : "meeting-live-partial"
                   }

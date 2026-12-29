@@ -4789,3 +4789,18 @@ button.meeting-seg-text.seekable:hover {
 .settings-details[open] > summary {
   margin-bottom: 8px;
 }
+
+.live-questions {
+  flex: 0 1 auto;
+  overflow: auto;
+  max-height: 45%;
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--border);
+}
+.live-questions summary { cursor: pointer; }
+.live-questions form { display: flex; gap: 6px; margin: 6px 0; }
+.live-questions input { flex: 1; min-width: 0; }
+.live-questions blockquote { margin: 4px 12px; }
