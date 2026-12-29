@@ -54,7 +54,7 @@ use lumen_asr::{
     StreamingRecognizer, StreamingStream,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::meeting_draft::{LiveLine, LiveTranscriptLog};
@@ -79,7 +79,7 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 /// (shared `t0` across tracks).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LiveTranscriptEvent {
+pub(crate) struct LiveTranscriptEvent {
     /// Meeting this event belongs to (the UI filters stale listeners).
     meeting_id: String,
     /// Stable segment identity, e.g. `mic-0`, `system-3`.
@@ -299,6 +299,7 @@ pub fn streaming_dir_if_ready() -> Option<PathBuf> {
 /// plus the track's native capture rate (resampled to the model rate inside
 /// the worker).
 pub struct LiveTrackFeed {
+    pub paused_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub rx: Receiver<LiveAudioPacket>,
     pub capture_rate: u32,
 }
@@ -344,6 +345,7 @@ const ANNOTATION_NOTICE_CAPACITY: usize = 16;
 /// Held in `AppState`; cross-platform and Send + Sync.
 #[derive(Default)]
 pub struct MeetingLive {
+    stable: Mutex<std::collections::HashMap<String, LiveTranscriptEvent>>,
     inner: Mutex<Option<Worker>>,
 }
 
@@ -429,6 +431,18 @@ impl MeetingLive {
         }
     }
 
+    pub(crate) fn snapshot(&self, id: &str) -> Vec<LiveTranscriptEvent> {
+        self.stable
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter(|e| e.meeting_id == id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Stop the active worker (if any) and wait for it to drain the last
     /// segment. Called from `stop_meeting_recording` after the recorder has
     /// been stopped (which drops the fan-out senders and naturally ends the
@@ -442,7 +456,11 @@ impl MeetingLive {
             return Vec::new();
         };
         worker.stop.store(true, Ordering::SeqCst);
-        worker.handle.join().unwrap_or_default()
+        let lines = worker.handle.join().unwrap_or_default();
+        if let Ok(mut map) = self.stable.lock() {
+            map.clear();
+        }
+        lines
     }
 }
 
@@ -597,6 +615,20 @@ impl SampleClock {
             anchor_seconds: None,
             samples_fed: 0,
             capture_rate: capture_rate.max(1),
+        }
+    }
+
+    fn observe_active(&mut self, arrival: f64, samples: usize, paused_ms: u64) -> (f64, f64) {
+        let active = (arrival - paused_ms as f64 / 1000.0).max(0.0);
+        let (start, end) = self.observe(active, samples);
+        let gap = active - end;
+        if gap > 1.5 {
+            if let Some(anchor) = self.anchor_seconds.as_mut() {
+                *anchor += gap;
+            }
+            (start + gap, active)
+        } else {
+            (start, end)
         }
     }
 
@@ -1574,9 +1606,11 @@ impl TrackState {
                     if action != LiveDropAction::None {
                         drop_actions.push(action);
                     }
-                    let (chunk_start, chunk_end) = self
-                        .sample_clock
-                        .observe(packet.start_seconds, packet.samples.len());
+                    let (chunk_start, chunk_end) = self.sample_clock.observe_active(
+                        packet.start_seconds,
+                        packet.samples.len(),
+                        self.feed.paused_ms.load(Ordering::SeqCst),
+                    );
                     self.tracker.note_audio(chunk_start);
                     self.clock = chunk_end;
                     let samples = if self.feed.capture_rate == STREAMING_TARGET_RATE {
@@ -1912,20 +1946,30 @@ fn emit(
     update: SegmentUpdate,
     speaker: Option<LiveSpeaker>,
 ) {
-    let _ = app.emit(
-        "meeting-live-transcript",
-        LiveTranscriptEvent {
-            meeting_id: meeting_id.to_string(),
-            segment_id: update.segment_id,
-            revision: update.revision,
-            track,
-            start_seconds: update.start_seconds,
-            end_seconds: update.end_seconds,
-            text: update.text,
-            is_final: update.is_final,
-            speaker,
-        },
-    );
+    let event = LiveTranscriptEvent {
+        meeting_id: meeting_id.to_string(),
+        segment_id: update.segment_id,
+        revision: update.revision,
+        track,
+        start_seconds: update.start_seconds,
+        end_seconds: update.end_seconds,
+        text: update.text,
+        is_final: update.is_final,
+        speaker,
+    };
+    // Publish to the in-memory snapshot before notifying subscribers. The
+    // crash journal is asynchronous and need not contain speaker revisions.
+    if event.is_final {
+        let state = app.state::<crate::AppState>();
+        if let Ok(mut map) = state.meeting_live.stable.lock() {
+            if event.text.trim().is_empty() {
+                map.remove(&event.segment_id);
+            } else {
+                map.insert(event.segment_id.clone(), event.clone());
+            }
+        };
+    }
+    let _ = app.emit("meeting-live-transcript", event);
 }
 
 #[cfg(test)]
@@ -2060,6 +2104,14 @@ mod tests {
         );
         tracker.on_endpoint("正在说的话", 3.0).unwrap();
         assert_eq!(tracker.current_partial(), None);
+    }
+
+    #[test]
+    fn active_clock_keeps_capture_loss_but_excludes_pause() {
+        let mut c = SampleClock::new(16000);
+        c.observe_active(0.1, 1600, 0);
+        let (start, _) = c.observe_active(310.2, 1600, 10000);
+        assert!((start - 300.1).abs() < 0.001);
     }
 
     #[test]

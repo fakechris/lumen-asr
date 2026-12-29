@@ -1,3 +1,4 @@
+import { CaptureHealth } from "./CaptureHealth";
 import type {
   ChangeEvent,
   Dispatch,
@@ -8,9 +9,13 @@ import type {
 } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { MeetingBrief } from "./MeetingBrief";
+import { LiveQuestions } from "./LiveQuestions";
 import { api } from "./api";
+import { RecordingStyle } from "./RecordingStyle";
+import { ReviewEditor } from "./ReviewEditor";
 import {
   useMeetingModels,
   type MeetingModels,
@@ -217,6 +222,7 @@ export function MeetingPanel({
   /** Tell the parent the request was consumed (so a repeat click re-fires). */
   onOpenMeetingConsumed?: () => void;
 }) {
+  const dirtyReview=useRef(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // 问会议 state lives here, not in the library: opening a citation unmounts
   // the library, and checking citations one by one must not lose the answer.
@@ -240,6 +246,10 @@ export function MeetingPanel({
   // clicking the same meeting's notification again later still re-opens it.
   useEffect(() => {
     if (openMeeting) {
+      if (dirtyReview.current && !window.confirm("修改尚未保存，放弃修改并切换会议？")) {
+        onOpenMeetingConsumed?.();
+        return;
+      }
       setOpenSeek(null);
       setSelectedId(openMeeting.id);
       onOpenMeetingConsumed?.();
@@ -249,9 +259,14 @@ export function MeetingPanel({
   if (selectedId) {
     return (
       <MeetingDetailView
+        key={selectedId}
+        onPart={openFromLibrary}
         meetingId={selectedId}
         initialSeekSeconds={openSeek}
-        onBack={() => setSelectedId(null)}
+        dirtyReview={dirtyReview}
+        onBack={() => {
+          if (!dirtyReview.current || window.confirm("修改尚未保存，放弃修改并返回？")) setSelectedId(null);
+        }}
         onError={onError}
         onNavigate={onNavigate}
         onToast={onToast}
@@ -449,11 +464,11 @@ function MeetingLibrary({
         }
       : null);
 
-  const startMeeting = useCallback(async () => {
+  const startMeeting = useCallback(async (event?: {key:string;title:string}) => {
     setStarting(true);
     onError(null);
     try {
-      const id = await api.startMeetingRecording(titleDraft.trim() || undefined);
+      const id = await api.startMeetingRecording(event?.title || titleDraft.trim() || undefined, event?.key);
       setActive({ id, startedAtMs: Date.now() });
       setTitleDraft("");
       await refresh(query);
@@ -761,6 +776,9 @@ function MeetingLibrary({
             </form>
           )}
         </div>
+        {!recording && /Mac/.test(navigator.platform) && (
+          <MeetingBrief meetings={meetings} onOpen={onOpen} start={startMeeting} disabled={starting || importing} />
+        )}
         <MeetingModelSetup models={models} />
         {askMode ? (
           <MeetingAsk
@@ -811,8 +829,8 @@ function MeetingLibrary({
 
       {pendingDelete && (
         <ConfirmDialog
-          title="删除会议？"
-          message={`「${meetingTitle(pendingDelete)}」将被永久删除，包括逐字稿、说话人、纪要与录音文件。此操作不可撤销。`}
+          title="永久删除整场会议及所有分段？"
+          message={`「${meetingTitle(pendingDelete)}」将被永久删除，包括所有续录段的逐字稿、说话人、纪要与录音文件。此操作不可撤销。`}
           confirmLabel="删除"
           busy={deleting}
           onConfirm={() => void confirmDelete()}
@@ -1253,7 +1271,8 @@ function RecordingBar({
           </button>
         </span>
       </div>
-      <LiveTranscript meetingId={meetingId} models={models} onError={onError} />
+      <CaptureHealth key={"health-"+meetingId} meetingId={meetingId} live />
+      <LiveTranscript key={meetingId} meetingId={meetingId} models={models} onError={onError} />
     </div>
   );
 }
@@ -1649,9 +1668,11 @@ function LiveTranscript({
   useEffect(() => {
     let un: (() => void) | undefined;
     let disposed = false;
+    const changed = new Set<string>();
     void listen<LiveEvent>("meeting-live-transcript", (e) => {
       const p = e.payload;
       if (p.meetingId !== meetingId) return; // stale worker / other recording
+      changed.add(p.segmentId);
       setActive(true);
       setSegments((prev) => {
         const current = prev.get(p.segmentId);
@@ -1665,6 +1686,17 @@ function LiveTranscript({
         return next;
       });
     }).then((fn) => {
+      if (!disposed) {
+        void invoke<{ rows: LiveEvent[] }>("live_snapshot", {meetingId, history:true}).then(({rows}) => {
+          if (disposed || !rows.length) return;
+          setActive(true);
+          setSegments(previous => {
+            const next = new Map(previous);
+            for (const row of rows) if (!changed.has(row.segmentId)) next.set(row.segmentId, row);
+            return next;
+          });
+        }).catch(() => { /* Live updates still work without a journal. */ });
+      }
       if (disposed) fn();
       else un = fn;
     });
@@ -1747,10 +1779,11 @@ function LiveTranscript({
     [ordered, annotations, selfIdentityId],
   );
 
+  const followLive = useRef(true);
   // Keep the newest text in view — but never yank the viewport (and the
   // fixed-positioned menu with it) while the user has a menu open.
   useEffect(() => {
-    if (menuFor !== null) return;
+    if (menuFor !== null || !followLive.current) return;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [ordered, menuFor]);
@@ -1817,6 +1850,12 @@ function LiveTranscript({
           点行尾「标注」可记录谁在说 · 停止后生成带说话人最终稿
         </span>
       </div>
+      <LiveQuestions lines={ordered} meetingId={meetingId} clock={formatClock}
+        speaker={id => {
+          const line = segments.get(id)!;
+          const boundary = boundaryForLine(annotations, line);
+          return boundary?.unassigned ? "未指定" : boundary?.display_name || line.speaker?.displayName || LIVE_TRACK_LABEL[line.track];
+        }} />
       {(Object.entries(degraded) as ["mic" | "system", { lostSeconds: number }][]).map(
         ([track, info]) => (
           <p key={track} className="muted-text meeting-live-note" role="status">
@@ -1830,7 +1869,11 @@ function LiveTranscript({
         ref={scrollRef}
         // The menu is fixed-positioned from the chip's rect at open time; any
         // scroll would leave it floating detached, so close it instead.
-        onScroll={closeMenus}
+        onScroll={e => {
+          const el = e.currentTarget;
+          followLive.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          closeMenus();
+        }}
       >
         {active ? (
           <div className="meeting-live-text">
@@ -1877,7 +1920,7 @@ function LiveTranscript({
                 spkColor != null && (namedBoundary != null || voiceprint != null);
               return (
                 <p
-                  key={seg.segmentId}
+                  id={"live-" + seg.segmentId} key={seg.segmentId}
                   className={
                     seg.isFinal ? "meeting-live-final" : "meeting-live-partial"
                   }
@@ -2158,6 +2201,7 @@ function RecordingWorkspace({
         />
       </div>
       <div className="meeting-rec-right">
+        <RecordingStyle key={meeting.id} meetingId={meeting.id} />
         <MeetingNotesEditor
           meetingId={meeting.id}
           initialNotes={meeting.notes}
@@ -2800,6 +2844,8 @@ function MeetingTrimDialog({
 // more 纪要/逐字稿 tab toggle. A "查看完整纪要" entry still opens the full minutes.
 
 function MeetingDetailView({
+  onPart,
+  dirtyReview,
   meetingId,
   initialSeekSeconds,
   onBack,
@@ -2809,9 +2855,11 @@ function MeetingDetailView({
   models,
 }: {
   meetingId: string;
+  onPart: (id: string) => void;
   /** Scroll the transcript to (and park the player at) this many seconds
    * once the meeting has loaded — a 问会议 citation open. */
   initialSeekSeconds?: number | null;
+  dirtyReview: MutableRefObject<boolean>;
   onBack: () => void;
   onError: (e: string | null) => void;
   onNavigate?: (tab: TabId) => void;
@@ -2855,6 +2903,7 @@ function MeetingDetailView({
   const [reprocessing, setReprocessing] = useState(false);
   const retryProcessing = useCallback(async () => {
     if (reprocessing) return;
+    if (dirtyReview.current && !window.confirm("修改尚未保存，放弃修改并重新处理？")) return;
     setReprocessing(true);
     try {
       await api.processMeetingNow(meetingId);
@@ -3117,6 +3166,7 @@ function MeetingDetailView({
   }
 
   async function doTrim(startSeconds: number, endSeconds: number) {
+    if (dirtyReview.current && !window.confirm("修改尚未保存，放弃修改并裁剪？")) return;
     setTrimming(true);
     onError(null);
     audioRef.current?.pause();
@@ -3245,29 +3295,30 @@ function MeetingDetailView({
             </button>
             {exportOpen && (
               <div className="meeting-export-menu" role="menu">
+                <button type="button" onClick={() => void doExportFile("parts")}>全部分段、字幕与原始音轨</button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("minutes_md")}
                 >
-                  会议纪要.md
+                  会议纪要.md（全段）
                 </button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("transcript_md")}
                 >
-                  完整逐字稿.md
+                  完整逐字稿.md（全段）
                 </button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("subtitles_srt")}
                 >
-                  字幕.srt
+                  字幕.srt（本段）
                 </button>
                 <button
                   type="button"
                   onClick={() => void doExportFile("data_json")}
                 >
-                  会议数据.json
+                  会议数据.json（本段）
                 </button>
                 {detail?.meeting.audio_path && (
                   <>
@@ -3276,19 +3327,19 @@ function MeetingDetailView({
                       type="button"
                       onClick={() => void doExportFile("mp3")}
                     >
-                      录音音频.mp3
+                      录音音频.mp3（本段）
                     </button>
                     <button
                       type="button"
                       onClick={() => void doExportFile("ogg")}
                     >
-                      录音音频.ogg
+                      录音音频.ogg（本段）
                     </button>
                     <button
                       type="button"
                       onClick={() => void doExportFile("wav")}
                     >
-                      录音音频.wav
+                      录音音频.wav（本段）
                     </button>
                   </>
                 )}
@@ -3297,6 +3348,9 @@ function MeetingDetailView({
           </div>
         </div>
       </header>
+      {meeting && meeting.status !== "recording" && <CaptureHealth key={meeting.id} meetingId={meeting.id}
+        seek={(seconds) => { seekTo(seconds); setJump({seconds, token: Date.now()}); }} />}
+      {meeting && <RecordingParts canLeave={() => !dirtyReview.current || window.confirm("修改尚未保存，放弃修改并切换录音段？")} meeting={meeting} open={onPart} onError={onError} />}
 
       {loading && !detail ? (
         <div className="card meeting-empty">
@@ -3321,6 +3375,9 @@ function MeetingDetailView({
         <>
           <div className="meeting-detail-body">
             <aside className="card meeting-index">
+              {(detail.meeting.status === "ready" || detail.meeting.status === "failed") && (
+                <ReviewEditor dirtyRef={dirtyReview} key={meetingId} detail={detail} reload={load} />
+              )}
               <MinutesIndex
                 detail={detail}
                 minutes={minutes}
@@ -4760,5 +4817,56 @@ function MeetingAudioBar({
       />
       <span className="meeting-audio-time">{formatClock(total)}</span>
     </div>
+  );
+}
+
+function RecordingParts({ meeting, open, onError, canLeave }: {
+  canLeave: () => boolean;
+  meeting: Meeting;
+  open: (id: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [parts, setParts] = useState<Meeting[]>([]);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    function refreshParts() { void api.recordingParts(meeting.id).then(rows => {
+      if (!active) return;
+      setParts(rows);
+      if (rows.some(p => p.id !== meeting.id && !["ready","failed"].includes(p.status))) {
+        timer = window.setTimeout(refreshParts, 2500);
+      }
+    }).catch(error => { if (active) onError(String(error)); });
+    }
+    refreshParts();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [meeting.id, meeting.status, onError]);
+  const canContinue = parts[0]?.status === "ready" &&
+    parts.every(part => part.status === "ready" || part.status === "failed");
+  if (!canContinue && parts.length < 2) return null;
+  return (
+    <nav aria-label="录音分段" style={{ display: "flex", gap: 8, overflowX: "auto", flexShrink: 0, padding: "4px 16px", alignItems: "center", whiteSpace: "nowrap" }}>
+      {parts.map((part, i) => {
+        const previous = parts[i - 1];
+        const gap = previous?.duration_seconds == null ? null :
+          Math.max(0, (Date.parse(part.created_at) - Date.parse(previous.created_at)) / 1000 - previous.duration_seconds);
+        return <span key={part.id}>
+          {previous && <span className="muted-text">{gap === null ? "间隔未知" : "间隔约 " + formatDuration(gap)} · </span>}
+          <button type="button" className="btn ghost small" disabled={part.id === meeting.id || busy}
+            aria-current={part.id === meeting.id} onClick={() => canLeave() && open(part.id)}>
+            第 {i + 1} 段 · {formatDuration(part.duration_seconds)}
+            {part.status !== "ready" && <StatusBadge status={part.status} />}
+          </button>
+        </span>;
+      })}
+      {canContinue && <button type="button" className="btn small" disabled={busy}
+        onClick={async () => {
+          if (!canLeave()) return;
+          setBusy(true);
+          try { open(await api.continueMeeting(meeting.id)); }
+          catch (error) { onError(String(error)); setBusy(false); }
+        }}>继续录音</button>}
+    </nav>
   );
 }

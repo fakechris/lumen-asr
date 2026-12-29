@@ -664,4 +664,4 @@ export type ExportPreset =
   | "subtitles_srt"
   | "data_json";
 
-export type ExportTarget = ExportPreset | "mp3" | "ogg" | "wav";
+export type ExportTarget = ExportPreset | "parts" | "mp3" | "ogg" | "wav";

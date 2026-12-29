@@ -36,6 +36,7 @@ mod meeting_live;
 mod meeting_mic_aec;
 mod meeting_queue;
 mod meeting_realtime;
+mod meeting_input;
 mod meeting_system_audio;
 mod minimax_asr;
 mod mod_chord;
@@ -62,7 +63,7 @@ use config::AppConfig;
 use lumen_asr::{
     default_qwen_dir, default_sensevoice_dir, default_whisper_dir, qwen_ready,
     resolve_qwen_asr_dir, resolve_sensevoice_dir, sensevoice_ready, whisper_ready, AudioCapture,
-    EngineKind, MeetingRecorder, QwenAsr, QwenAsrConfig, SenseVoiceSherpaAsr, WhisperAsr,
+    EngineKind, QwenAsr, QwenAsrConfig, SenseVoiceSherpaAsr, WhisperAsr,
 };
 use lumen_platform::{default_data_dir, default_db_path};
 use lumen_store::{SessionArtifactPaths, Store};
@@ -518,7 +519,7 @@ pub struct AppState {
     /// Serializes capture transitions and holds attenuation only while recording.
     pub dictation_ducking: Mutex<Option<lumen_platform_macos::AudioDuckingGuard>>,
     /// Independent continuous recorder for meetings (never touches `audio`).
-    pub meeting_recorder: MeetingRecorder,
+    pub meeting_recorder: meeting_input::MeetingInput,
     /// Held while a meeting is recording to prevent idle system sleep and App
     /// Nap so the audio capture callbacks are not suspended. `None` when no
     /// recording is active. Best-effort — acquiring never blocks recording.
@@ -751,7 +752,7 @@ pub fn run() {
             edit_learning,
             audio,
             dictation_ducking: Mutex::new(None),
-            meeting_recorder: MeetingRecorder::new(),
+            meeting_recorder: meeting_input::MeetingInput::default(),
             meeting_power_guard: Mutex::new(None),
             meeting_battery_poll: Mutex::new(None),
             meeting_watchdog: Mutex::new(None),
@@ -832,6 +833,7 @@ pub fn run() {
             hotkey::resume_hotkeys,
             hotkey::start_fn_capture,
             hotkey::stop_fn_capture,
+            meeting_cmd::meeting_brief,
             meeting_cmd::start_meeting_recording,
             meeting_cmd::stop_meeting_recording,
             meeting_cmd::pause_meeting_recording,
@@ -850,6 +852,7 @@ pub fn run() {
             meeting_cmd::set_meeting_watchdog_config,
             meeting_cmd::get_meeting_audio_format,
             meeting_cmd::set_meeting_audio_format,
+            meeting_cmd::meeting_style,
             meeting_cmd::list_minutes_templates,
             meeting_cmd::get_minutes_template,
             meeting_cmd::set_minutes_template,
@@ -862,10 +865,18 @@ pub fn run() {
             meeting_cmd::continue_meeting_after_max_duration,
             meeting_cmd::process_meeting_now,
             meeting_cmd::import_meeting_file,
+            meeting_cmd::meeting_capture_health,
+            meeting_cmd::retry_meeting_track,
             meeting_cmd::list_meetings,
+            meeting_cmd::continue_meeting,
+            meeting_cmd::recording_parts,
             meeting_cmd::search_meetings,
+            meeting_cmd::live_snapshot,
+            meeting_cmd::ask_live,
             meeting_cmd::ask_meetings,
             meeting_cmd::get_meeting_detail,
+            meeting_cmd::edit_review,
+            meeting_cmd::suggest_review,
             meeting_cmd::save_meeting_notes,
             meeting_cmd::rename_meeting,
             meeting_cmd::trim_meeting_audio,

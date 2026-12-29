@@ -75,6 +75,108 @@ fn insert_enroll_conflict_on(
 impl Store {
     // ----- meetings ---------------------------------------------------------
 
+    pub fn create_for_event(
+        &self,
+        meeting: &Meeting,
+        key: &str,
+        series: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.create_meeting(meeting)?;
+        self.link_occurrence(meeting.id, key, series)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prepend_attendees(&self, id: Uuid, before: &str, after: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE meetings SET notes=?3 WHERE id=?1 AND notes=?2",
+            params![id.to_string(), before, after],
+        )? == 1)
+    }
+
+    pub fn link_occurrence(&self, id: Uuid, key: &str, series: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meeting_events(meeting_id,occurrence,recurrence) VALUES(?1,?2,?3)
+            ON CONFLICT(meeting_id) DO NOTHING",
+            params![id.to_string(), key, series],
+        )?;
+        Ok(())
+    }
+
+    pub fn event_history(
+        &self,
+        key: &str,
+        series: Option<&str>,
+    ) -> Result<(Option<String>, Vec<String>)> {
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT meeting_id FROM meeting_events WHERE occurrence=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut statement=self.conn.prepare("SELECT m.id FROM meetings m LEFT JOIN meeting_parts p ON m.id=p.part JOIN meeting_events e ON COALESCE(p.root,m.id)=e.meeting_id
+            WHERE e.occurrence<>?1 AND e.recurrence=?2 AND m.status='ready' ORDER BY m.created_at DESC LIMIT 5")?;
+        let previous = statement
+            .query_map(params![key, series], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((existing, previous))
+    }
+
+    pub fn link_series(&self, id: Uuid, series: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO meeting_styles(meeting_id,series) VALUES(?1,?2)
+          ON CONFLICT(meeting_id) DO UPDATE SET series=excluded.series WHERE resolved IS NULL AND series IS NULL",
+          params![id.to_string(),series])?;
+        Ok(())
+    }
+
+    pub fn meeting_style(&self, id: Uuid) -> Result<(bool, Option<String>, Option<String>)> {
+        Ok(self.conn.query_row("SELECT m.series IS NOT NULL,m.selected,s.template
+          FROM meeting_styles m LEFT JOIN series_styles s ON m.series=s.series WHERE m.meeting_id=?1",
+          [id.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.unwrap_or_default())
+    }
+
+    pub fn choose_style(&self, id: Uuid, series: bool, name: Option<&str>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = id.to_string();
+        let active: bool = tx.query_row(
+            "SELECT status='recording' FROM meetings WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(active, "录音已结束");
+        if series {
+            let key: String = tx.query_row(
+                "SELECT series FROM meeting_styles WHERE meeting_id=?1 AND resolved IS NULL",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if let Some(name) = name {
+                tx.execute(
+                    "INSERT OR REPLACE INTO series_styles(series,template) VALUES(?1,?2)",
+                    params![key, name],
+                )?;
+            } else {
+                tx.execute("DELETE FROM series_styles WHERE series=?1", [key])?;
+            }
+        } else {
+            let changed=tx.execute("INSERT INTO meeting_styles(meeting_id,selected) VALUES(?1,?2)
+              ON CONFLICT(meeting_id) DO UPDATE SET selected=excluded.selected WHERE resolved IS NULL",params![id,name])?;
+            anyhow::ensure!(changed == 1, "模板已锁定");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Both draft and final readers use the winning choice, including after restart.
+    pub fn freeze_style(&self, id: Uuid, snapshot: &str) -> Result<String> {
+        Ok(self.conn.query_row("INSERT INTO meeting_styles(meeting_id,resolved) VALUES(?1,?2)
+          ON CONFLICT(meeting_id) DO UPDATE SET resolved=coalesce(resolved,excluded.resolved) RETURNING resolved",
+          params![id.to_string(),snapshot],|r|r.get(0))?)
+    }
+
     /// Insert a new meeting row.
     pub fn create_meeting(&self, meeting: &Meeting) -> Result<()> {
         self.conn.execute(
@@ -98,6 +200,99 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn recording_root(&self, id: Uuid) -> Result<Uuid> {
+        let root: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT root FROM meeting_parts WHERE part=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match root {
+            Some(value) => Uuid::parse_str(&value)?,
+            None => id,
+        })
+    }
+
+    pub fn recording_parts(&self, id: Uuid) -> Result<Vec<Meeting>> {
+        let root = self.recording_root(id)?;
+        let mut parts = vec![self
+            .get_meeting(root)?
+            .ok_or_else(|| anyhow::anyhow!("meeting not found"))?];
+        let mut stmt=self.conn.prepare("SELECT m.id,created_at,title,audio_path,duration_seconds,status,language,failure_reason,notes,system_audio_path FROM meetings m JOIN meeting_parts p ON p.part=m.id WHERE root=?1 ORDER BY position")?;
+        for row in stmt.query_map([root.to_string()], map_meeting)? {
+            parts.push(row?);
+        }
+        Ok(parts)
+    }
+
+    pub fn continue_recording(&self, id: Uuid, meeting: &mut Meeting) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let parts = self.recording_parts(id)?;
+        anyhow::ensure!(
+            parts[0].status == MeetingStatus::Ready
+                && parts
+                    .iter()
+                    .all(|m| matches!(m.status, MeetingStatus::Ready | MeetingStatus::Failed)),
+            "请等待会议处理完成"
+        );
+        meeting.title = parts[0].title.clone();
+        self.create_meeting(meeting)?;
+        tx.execute("INSERT INTO meeting_styles(meeting_id,series,selected) SELECT ?1,series,selected FROM meeting_styles WHERE meeting_id=?2",params![meeting.id.to_string(),parts[0].id.to_string()])?;
+        tx.execute("INSERT INTO meeting_parts(part,root,position) SELECT ?1,?2,COALESCE(MAX(position),0)+1 FROM meeting_parts WHERE root=?2", params![meeting.id.to_string(),parts[0].id.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_recording_group(&self, id: Uuid) -> Result<Vec<Meeting>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if self.get_meeting(id)?.is_none() {
+            return Ok(vec![]);
+        }
+        let parts = self.recording_parts(id)?;
+        anyhow::ensure!(
+            parts
+                .iter()
+                .all(|m| matches!(m.status, MeetingStatus::Ready | MeetingStatus::Failed)),
+            "请等待录制或处理结束"
+        );
+        for part in parts.iter().rev() {
+            self.delete_meeting(part.id)?;
+        }
+        tx.commit()?;
+        Ok(parts)
+    }
+
+    /// List one entry per meeting while keeping recovery queries per recording.
+    pub fn recording_library(
+        &self,
+        status: Option<MeetingStatus>,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Meeting>> {
+        let mut stmt=self.conn.prepare("WITH library AS (
+          SELECT m.*, COALESCE(p.root,m.id) AS group_id,
+          MAX(created_at) OVER (PARTITION BY COALESCE(p.root,m.id)) AS latest,
+          ROW_NUMBER() OVER (PARTITION BY COALESCE(p.root,m.id) ORDER BY
+            CASE WHEN status NOT IN ('failed','ready') THEN 0 WHEN p.root IS NULL THEN 1 ELSE 2 END,
+            p.position DESC) AS priority
+          FROM meetings m LEFT JOIN meeting_parts p ON p.part=m.id
+        )
+        SELECT id,created_at,title,audio_path,duration_seconds,status,language,failure_reason,notes,system_audio_path
+        FROM library WHERE priority=1 AND (?1 IS NULL OR status=?1) AND (?2 IS NULL OR instr(title,?2)>0)
+        ORDER BY latest DESC LIMIT ?3")?;
+        let rows = stmt.query_map(
+            params![
+                status.map(|s| s.as_str()),
+                query.map(str::trim).filter(|s| !s.is_empty()),
+                limit
+            ],
+            map_meeting,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Update only the lifecycle status of a meeting. Returns `true` if a row
@@ -125,10 +320,13 @@ impl Store {
     /// failure is actionable instead of a bare "失败" badge. Returns `true` if a
     /// row was updated.
     pub fn fail_meeting(&self, id: Uuid, reason: Option<&str>) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
         let changed = self.conn.execute(
             "UPDATE meetings SET status='failed', failure_reason=?2 WHERE id=?1",
             params![id.to_string(), reason],
         )?;
+        tx.execute("DELETE FROM meeting_events WHERE meeting_id=?1 AND EXISTS(SELECT 1 FROM meetings WHERE id=?1 AND audio_path IS NULL AND system_audio_path IS NULL)",[id.to_string()])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -194,9 +392,29 @@ impl Store {
         )?;
         transaction.execute("DELETE FROM speakers WHERE meeting_id=?1", params![&id])?;
         transaction.execute(
-            "DELETE FROM meeting_summaries WHERE meeting_id=?1",
+            "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND model IS NOT 'user-edited'",
             params![&id],
         )?;
+        // Manual text survives trimming, but its old audio offsets are invalid.
+        let manual:Option<(String,String)>=transaction.query_row(
+            "SELECT id,content FROM meeting_summaries WHERE meeting_id=?1 AND model='user-edited'",
+            [&id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((row, content)) = manual {
+            let mut doc: serde_json::Value = serde_json::from_str(&content)?;
+            for key in ["decisions", "action_items", "discussion", "open_questions"] {
+                if let Some(items) = doc.get_mut(key).and_then(|v| v.as_array_mut()) {
+                    for entry in items {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.remove("source");
+                        }
+                    }
+                }
+            }
+            transaction.execute(
+                "UPDATE meeting_summaries SET content=?2 WHERE id=?1",
+                params![row, doc.to_string()],
+            )?;
+        }
         transaction.execute(
             "DELETE FROM live_annotations WHERE meeting_id=?1",
             params![&id],
@@ -227,8 +445,8 @@ impl Store {
         let trimmed = title.trim();
         let value = (!trimmed.is_empty()).then_some(trimmed);
         let changed = self.conn.execute(
-            "UPDATE meetings SET title=?2 WHERE id=?1",
-            params![id.to_string(), value],
+            "UPDATE meetings SET title=?2 WHERE id=?1 OR id IN (SELECT part FROM meeting_parts WHERE root=?1)",
+            params![self.recording_root(id)?.to_string(), value],
         )?;
         Ok(changed > 0)
     }
@@ -271,6 +489,51 @@ impl Store {
             params![id.to_string(), notes],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Compare and swap both inputs so a delayed suggestion cannot erase another edit.
+    pub fn edit_review(
+        &self,
+        id: Uuid,
+        notes: &str,
+        next_notes: &str,
+        minutes: Option<&str>,
+        next_minutes: Option<&str>,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let meeting = self
+            .get_meeting(id)?
+            .ok_or_else(|| anyhow::anyhow!("会议已删除"))?;
+        anyhow::ensure!(
+            matches!(meeting.status, MeetingStatus::Ready | MeetingStatus::Failed),
+            "请在处理结束后保存"
+        );
+        let current = self
+            .list_summaries(id)?
+            .into_iter()
+            .find(|s| s.kind == SummaryKind::Summary && s.model.as_deref() == Some("user-edited"));
+        anyhow::ensure!(
+            meeting.notes == notes && current.as_ref().map(|s| s.content.as_str()) == minutes,
+            "已有更新，未覆盖。请复制当前修改后重新打开。"
+        );
+        if next_notes != notes {
+            self.set_meeting_notes(id, next_notes)?;
+        }
+        if next_minutes != minutes {
+            if let Some(row) = current {
+                tx.execute(
+                    "DELETE FROM meeting_summaries WHERE id=?1",
+                    [row.id.to_string()],
+                )?;
+            }
+            if let Some(value) = next_minutes {
+                let mut row = MeetingSummary::new(id, SummaryKind::Summary, value);
+                row.model = Some("user-edited".into());
+                insert_summary(&tx, &row)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_meeting(&self, id: Uuid) -> Result<Option<Meeting>> {
@@ -419,7 +682,7 @@ impl Store {
         )?;
         transaction.execute("DELETE FROM speakers WHERE meeting_id=?1", params![id])?;
         transaction.execute(
-            "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND kind<>?2",
+            "DELETE FROM meeting_summaries WHERE meeting_id=?1 AND kind<>?2 AND model IS NOT 'user-edited'",
             params![id, SummaryKind::MinutesDraft.as_str()],
         )?;
         transaction.commit()?;
@@ -922,7 +1185,7 @@ impl Store {
                 SELECT id, meeting_id, kind, content, created_at, model
                 FROM meeting_summaries
                 WHERE meeting_id=?1 AND kind=?2
-                ORDER BY created_at DESC
+                ORDER BY (model IS 'user-edited') DESC, created_at DESC
                 LIMIT 1
                 "#,
                 params![meeting_id.to_string(), kind.as_str()],
@@ -939,7 +1202,7 @@ impl Store {
             SELECT id, meeting_id, kind, content, created_at, model
             FROM meeting_summaries
             WHERE meeting_id=?1
-            ORDER BY created_at DESC
+            ORDER BY (model IS 'user-edited') DESC,created_at DESC
             "#,
         )?;
         let rows = statement.query_map(params![meeting_id.to_string()], map_summary)?;
@@ -1151,6 +1414,171 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn event_instances_are_distinct_and_deleted_history_disappears() {
+        let (_dir, s) = open_store();
+        let mut m = Meeting::new();
+        m.status = MeetingStatus::Ready;
+        s.create_meeting(&m).unwrap();
+        s.link_occurrence(m.id, "first", Some("team")).unwrap();
+        assert_eq!(
+            s.event_history("first", Some("team")).unwrap(),
+            (Some(m.id.to_string()), vec![])
+        );
+        assert_eq!(
+            s.event_history("next", Some("team")).unwrap().1,
+            vec![m.id.to_string()]
+        );
+        for other in [None, Some("other")] {
+            assert!(s.event_history("next", other).unwrap().1.is_empty());
+        }
+        let second = Meeting::new();
+        assert!(s.create_for_event(&second, "first", Some("team")).is_err());
+        assert!(s.get_meeting(second.id).unwrap().is_none());
+        s.set_meeting_notes(m.id, "edited").unwrap();
+        assert!(!s.prepend_attendees(m.id, "", "old").unwrap());
+        assert_eq!(s.get_meeting(m.id).unwrap().unwrap().notes, "edited");
+        s.delete_meeting(m.id).unwrap();
+        assert!(s.event_history("next", Some("team")).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn styles_survive_restart_and_isolate_series() {
+        let (dir, store) = open_store();
+        let id = Meeting::new();
+        store.create_meeting(&id).unwrap();
+        store.link_series(id.id, "one").unwrap();
+        store.choose_style(id.id, true, Some("weekly")).unwrap();
+        store.choose_style(id.id, false, Some("custom")).unwrap();
+        assert_eq!(
+            store.meeting_style(id.id).unwrap(),
+            (true, Some("custom".into()), Some("weekly".into()))
+        );
+        store.freeze_style(id.id, "custom").unwrap();
+        store
+            .update_meeting_status(id.id, MeetingStatus::Ready)
+            .unwrap();
+        drop(store);
+        let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
+        assert_eq!(store.freeze_style(id.id, "other").unwrap(), "custom");
+        for key in ["two", "one"] {
+            let m = Meeting::new();
+            store.create_meeting(&m).unwrap();
+            store.link_series(m.id, key).unwrap();
+            assert_eq!(store.meeting_style(m.id).unwrap().2.is_some(), key == "one");
+            store.choose_style(m.id, true, None).unwrap();
+            assert_eq!(store.meeting_style(m.id).unwrap().2, None);
+            store
+                .update_meeting_status(m.id, MeetingStatus::Ready)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_start_releases_occurrence_and_history_includes_continuations() {
+        let (_dir, s) = open_store();
+        let m = Meeting::new();
+        s.create_for_event(&m, "event", Some("team")).unwrap();
+        s.fail_meeting(m.id, None).unwrap();
+        let mut next = Meeting::new();
+        next.status = MeetingStatus::Ready;
+        s.create_for_event(&next, "event", Some("team")).unwrap();
+        let mut second = Meeting::new();
+        s.continue_recording(next.id, &mut second).unwrap();
+        s.update_meeting_status(second.id, MeetingStatus::Ready)
+            .unwrap();
+        assert_eq!(s.event_history("later", Some("team")).unwrap().1.len(), 2);
+    }
+
+    #[test]
+    fn continued_recordings_survive_restart_and_retry() {
+        let (dir, store) = open_store();
+        let mut first = Meeting::new();
+        first.status = MeetingStatus::Ready;
+        first.notes = "firstmarker".into();
+        first.audio_path = Some("first.wav".into());
+        store.create_meeting(&first).unwrap();
+        let mut second = Meeting::new();
+        second.notes = "secondmarker".into();
+        store.continue_recording(first.id, &mut second).unwrap();
+        assert!(store
+            .continue_recording(first.id, &mut Meeting::new())
+            .is_err());
+        drop(store);
+        let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
+        assert_eq!(
+            store
+                .list_meetings_by_status(MeetingStatus::Recording)
+                .unwrap()[0]
+                .id,
+            second.id
+        );
+        for status in [
+            MeetingStatus::Failed,
+            MeetingStatus::Processing,
+            MeetingStatus::Ready,
+        ] {
+            store.update_meeting_status(second.id, status).unwrap();
+            let parts = store.recording_parts(second.id).unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[0].audio_path, first.audio_path);
+            assert_eq!(parts[0].notes, first.notes);
+            assert_eq!(store.recording_library(None, None, 20).unwrap().len(), 1);
+        }
+        assert_eq!(
+            store.recording_library(None, None, 20).unwrap()[0].id,
+            first.id
+        );
+        store.set_meeting_title(second.id, "updated").unwrap();
+        assert_eq!(
+            store
+                .get_meeting(first.id)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("updated")
+        );
+        for marker in ["firstmarker", "secondmarker"] {
+            assert_eq!(store.search_meetings(None, marker, 10).unwrap().len(), 1);
+        }
+        assert_eq!(store.delete_recording_group(second.id).unwrap().len(), 2);
+        assert!(store.list_meetings(20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn review_rejects_stale_edits_and_preserves_changes_on_regeneration() {
+        let (_dir, store) = open_store();
+        let mut m = Meeting::new();
+        m.status = MeetingStatus::Ready;
+        store.create_meeting(&m).unwrap();
+        store
+            .edit_review(m.id, "", "one", None, Some("manual"))
+            .unwrap();
+        assert!(store.edit_review(m.id, "", "late", None, None).is_err());
+        store.clear_meeting_transcript(m.id).unwrap();
+        store
+            .save_summary(&MeetingSummary::new(
+                m.id,
+                SummaryKind::Summary,
+                "automatic",
+            ))
+            .unwrap();
+        assert_eq!(store.list_summaries(m.id).unwrap()[0].content, "manual");
+        store
+            .edit_review(m.id, "one", "", Some("manual"), None)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_summary(m.id, SummaryKind::Summary)
+                .unwrap()
+                .unwrap()
+                .content,
+            "automatic"
+        );
+        assert_eq!(store.get_meeting(m.id).unwrap().unwrap().notes, "");
     }
 
     #[test]

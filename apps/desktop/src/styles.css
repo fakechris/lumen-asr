@@ -4789,3 +4789,28 @@ button.meeting-seg-text.seekable:hover {
 .settings-details[open] > summary {
   margin-bottom: 8px;
 }
+
+.meeting-review-editor { padding: 10px 14px; font-size: 13px; }
+.meeting-review-editor summary { cursor: pointer; font-weight: 600; }
+.meeting-review-editor textarea,
+.meeting-review-editor select { width: 100%; margin-top: 8px; }
+.meeting-review-editor textarea { resize: vertical; line-height: 1.6; }
+.meeting-review-editor button { margin: 6px 4px 0 0; }
+.meeting-review-editor del,
+.meeting-review-editor ins { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding: 6px; }
+.meeting-review-editor del { background: #dc26261a; }
+.meeting-review-editor ins { background: #16a34a1a; text-decoration: none; }
+.live-questions {
+  flex: 0 1 auto;
+  overflow: auto;
+  max-height: 45%;
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--border);
+}
+.live-questions summary { cursor: pointer; }
+.live-questions form { display: flex; gap: 6px; margin: 6px 0; }
+.live-questions input { flex: 1; min-width: 0; }
+.live-questions blockquote { margin: 4px 12px; }

@@ -879,6 +879,12 @@ async fn run(
             );
         }
     }
+    // Annotation matching and echo suppression need track-local timestamps.
+    // Persist on the player's clock only after those passes have finished.
+    align_playback(
+        &mut assembled.segments,
+        crate::echo::read_timeline_skew(wav),
+    );
     // Clear any prior transcript for this meeting first, so a reprocess/retry
     // replaces the result instead of appending a second set of speakers and
     // segments (which doubled the data on the failed-meeting retry path).
@@ -1120,4 +1126,39 @@ mod tests {
         // No transcript rows were written on the failed path.
         assert!(store.list_segments(meeting.id).unwrap().is_empty());
     }
+}
+
+fn align_playback(rows: &mut [lumen_core::TranscriptSegment], skew: f64) {
+    if skew <= 0.0 {
+        return;
+    }
+    for row in rows
+        .iter_mut()
+        .filter(|r| r.channel == Some(lumen_core::SegmentChannel::System))
+    {
+        row.start_seconds += skew;
+        row.end_seconds += skew;
+        for word in row.words.iter_mut().flatten() {
+            word.start += skew;
+            word.end += skew;
+        }
+    }
+    rows.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
+    for (seq, row) in rows.iter_mut().enumerate() {
+        row.seq = seq as u32;
+    }
+}
+
+#[test]
+fn recovered_system_track_follows_player_clock() {
+    let id = uuid::Uuid::new_v4();
+    let mut rows = [
+        lumen_core::TranscriptSegment::new(id, 0, 0.0, 1.0, "remote"),
+        lumen_core::TranscriptSegment::new(id, 1, 1.0, 2.0, "local"),
+    ];
+    rows[0].channel = Some(lumen_core::SegmentChannel::System);
+    align_playback(&mut rows, 300.0);
+    assert_eq!(rows[0].text, "local");
+    assert_eq!(rows[1].seq, 1);
+    assert_eq!(rows[1].start_seconds, 300.0);
 }
