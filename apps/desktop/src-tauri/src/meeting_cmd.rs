@@ -909,7 +909,7 @@ pub async fn meeting_brief(state: State<'_, AppState>) -> Result<serde_json::Val
 /// default, WAV when configured), and
 /// suspends the dictation hotkey. Returns the new meeting id.
 #[tauri::command]
-pub fn start_meeting_recording(
+pub async fn start_meeting_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     title: Option<String>,
@@ -926,9 +926,13 @@ pub fn start_meeting_recording(
             return Err("日历关联已关闭".into());
         }
         Some(
-            lumen_platform_macos::calendar_current_or_upcoming_event(60)
-                .filter(|e| e.occurrence.as_ref() == Some(&key))
-                .ok_or("日程已变化，请刷新")?,
+            tauri::async_runtime::spawn_blocking(|| {
+                lumen_platform_macos::calendar_current_or_upcoming_event(60)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .filter(|e| e.occurrence.as_ref() == Some(&key))
+            .ok_or("日程已变化，请刷新")?,
         )
     } else {
         None
@@ -979,6 +983,15 @@ fn start_meeting_recording_with_targets(
     });
     let meeting_id = meeting.id;
     if let Err(e) = with_store(&state, |s| {
+        if let Some(event) = &selected {
+            return s
+                .create_for_event(
+                    &meeting,
+                    event.occurrence.as_deref().ok_or("日程标识不可用")?,
+                    event.recurrence.as_deref(),
+                )
+                .map_err(|e| e.to_string());
+        }
         s.create_meeting(&meeting).map_err(|e| e.to_string())
     }) {
         state.capture.force_idle();
@@ -1522,7 +1535,7 @@ fn apply_calendar_event(
     };
     if let Some(merged) = merge_attendees_into_notes(&meeting.notes, &event.attendee_names) {
         store
-            .set_meeting_notes(meeting_id, &merged)
+            .prepend_attendees(meeting_id, &meeting.notes, &merged)
             .map_err(|e| e.to_string())?;
     }
     // Only ids and counts in the log — the event title / attendees are

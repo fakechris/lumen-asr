@@ -75,6 +75,26 @@ fn insert_enroll_conflict_on(
 impl Store {
     // ----- meetings ---------------------------------------------------------
 
+    pub fn create_for_event(
+        &self,
+        meeting: &Meeting,
+        key: &str,
+        series: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.create_meeting(meeting)?;
+        self.link_occurrence(meeting.id, key, series)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prepend_attendees(&self, id: Uuid, before: &str, after: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE meetings SET notes=?3 WHERE id=?1 AND notes=?2",
+            params![id.to_string(), before, after],
+        )? == 1)
+    }
+
     pub fn link_occurrence(&self, id: Uuid, key: &str, series: Option<&str>) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meeting_events(meeting_id,occurrence,recurrence) VALUES(?1,?2,?3)
@@ -1201,6 +1221,12 @@ mod tests {
         for other in [None, Some("other")] {
             assert!(s.event_history("next", other).unwrap().1.is_empty());
         }
+        let second = Meeting::new();
+        assert!(s.create_for_event(&second, "first", Some("team")).is_err());
+        assert!(s.get_meeting(second.id).unwrap().is_none());
+        s.set_meeting_notes(m.id, "edited").unwrap();
+        assert!(!s.prepend_attendees(m.id, "", "old").unwrap());
+        assert_eq!(s.get_meeting(m.id).unwrap().unwrap().notes, "edited");
         s.delete_meeting(m.id).unwrap();
         assert!(s.event_history("next", Some("team")).unwrap().1.is_empty());
     }

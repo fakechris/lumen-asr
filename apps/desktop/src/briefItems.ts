@@ -16,8 +16,8 @@ export function briefItems(detail: MeetingDetail) {
         const at = item.source?.start;
         if (at == null || !Number.isFinite(at) || at < 0 || !item.text)
           return [];
-        const segment = detail.segments.find(
-          (s) => s.start_seconds <= at && s.end_seconds >= at && s.text.trim(),
+        const segment = detail.segments.find(s=>s.start_seconds===at && s.text.trim()) ?? detail.segments.find(
+          (s) => s.start_seconds <= at && s.end_seconds > at && s.text.trim(),
         );
         if (!segment) return [];
         return [
