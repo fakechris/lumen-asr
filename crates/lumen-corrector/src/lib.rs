@@ -522,7 +522,11 @@ fn preserves_context_integrity(input: &str, output: &str) -> bool {
     validate_context_integrity(input, output).is_ok()
 }
 
-fn validate_context_integrity(input: &str, output: &str) -> Result<(), CorrectorFallbackReason> {
+/// Check edited speech against its source when other text is in the request.
+pub fn validate_context_integrity(
+    input: &str,
+    output: &str,
+) -> Result<(), CorrectorFallbackReason> {
     const MAX_CONTENT_CHARS: usize = 4_096;
 
     if !preserves_protected_tokens(input, output) {

@@ -63,6 +63,7 @@ pub(crate) fn build_meeting_realtime_config(state: &AppState) -> Option<Realtime
         hotwords,
         model: String::new(),
         two_pass: false,
+        preview_on_pause: false,
         confirmed: None,
     })
 }

@@ -1186,6 +1186,12 @@ pub async fn stop_and_transcribe_inner(
         state.capture.end_dictation();
         result
     };
+    // Disconnect only the realtime tap. Its bridge drains queued samples,
+    // then sends EOS while context sealing and preprocessing are running.
+    // Keep the handle in state so early returns can still cancel the task.
+    if capture_result.is_ok() && state.realtime.lock().is_some() {
+        let _ = state.audio.set_live_tap(None);
+    }
     let FrozenContextAttachment {
         corrector_projection: captured_context,
         late_archive: mut late_context_archive,
@@ -2276,6 +2282,7 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
     };
     let config = crate::realtime_asr::RealtimeConfig {
         two_pass,
+        preview_on_pause: asr_cfg.volc_dictation_mode == crate::config::VolcDictationMode::Adaptive,
         confirmed: revision.as_ref().map(|r| r.sender()),
         provider: provider.clone(),
         api_key: asr_cfg.api_key.clone(),
@@ -2381,7 +2388,6 @@ async fn finish_realtime(
     let mut handle = state.realtime.lock().take()?;
     let started_revision = handle.revision.take();
     let two_pass = handle.two_pass;
-    let _ = state.audio.set_live_tap(None);
     let started = Instant::now();
     let provider = handle.provider.clone();
     let partial = handle.partial.lock().clone();

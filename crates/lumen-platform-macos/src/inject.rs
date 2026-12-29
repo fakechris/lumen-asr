@@ -76,13 +76,11 @@ fn paste_with_restore_sync(text: &str, preserve: bool) -> Result<(), InjectError
     // only what the paste changed.
     let field = FocusedField::capture();
     simulate_cmd_v(PasteRoute::Hid)?;
-    // Give terminal/Electron time to consume pasteboard.
-    thread::sleep(PASTE_SETTLE);
 
     if let Some(field) = field.as_ref() {
         let mut retried = false;
         loop {
-            let landing = await_landing(field);
+            let landing = await_landing(field, text);
             let clipboard_ours = clipboard_change_count() == our_change;
             match next_paste_step(landing, clipboard_ours, retried) {
                 PasteStep::Finish => {
@@ -100,7 +98,6 @@ fn paste_with_restore_sync(text: &str, preserve: bool) -> Result<(), InjectError
                         "paste did not change the focused field; retrying once"
                     );
                     simulate_cmd_v(route)?;
-                    thread::sleep(PASTE_SETTLE);
                 }
                 PasteStep::KeepTextOnClipboard => {
                     // Restoring now would erase the only copy of the dictation
@@ -111,6 +108,8 @@ fn paste_with_restore_sync(text: &str, preserve: bool) -> Result<(), InjectError
                 }
             }
         }
+    } else {
+        thread::sleep(PASTE_SETTLE);
     }
 
     if let Some(previous) = previous {
@@ -138,7 +137,14 @@ const LANDING_GRACE: Duration = Duration::from_millis(300);
 const LANDING_POLL: Duration = Duration::from_millis(50);
 
 /// Poll the field until it shows the paste or the grace period runs out.
-fn await_landing(field: &FocusedField) -> Landing {
+fn await_landing(field: &FocusedField, text: &str) -> Landing {
+    let posted = Instant::now();
+    thread::sleep(Duration::from_millis(35));
+    if field.confirmed_insert(text) {
+        return Landing::Landed;
+    }
+    // Preserve the full settle and retry windows on ambiguous observations.
+    thread::sleep(PASTE_SETTLE.saturating_sub(posted.elapsed()));
     let deadline = Instant::now() + LANDING_GRACE;
     loop {
         let landing = field.check();
@@ -156,6 +162,10 @@ struct FocusedField;
 impl FocusedField {
     fn capture() -> Option<Self> {
         None
+    }
+
+    fn confirmed_insert(&self, _: &str) -> bool {
+        false
     }
 
     fn check(&self) -> Landing {
