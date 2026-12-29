@@ -303,6 +303,7 @@ pub struct MeetingRecordingDto {
 #[derive(Debug, Default)]
 pub struct MeetingRecordingOwner {
     active_id: Option<Uuid>,
+    clock: Option<std::time::Instant>,
     last_completed: Option<MeetingRecordingDto>,
 }
 
@@ -1283,6 +1284,7 @@ fn start_meeting_recording_with_targets(
         }
     }
 
+    recording_owner.clock = Some(t0);
     recording_owner.started(meeting_id);
     tracing::info!(meeting_id = %meeting_id, "meeting recording started");
     Ok(meeting_id.to_string())
@@ -3337,12 +3339,49 @@ pub fn search_meetings(
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LiveEvidence {
+    source: usize,
+    speaker: String,
+    text: String,
+}
+
+#[tauri::command]
+pub async fn live_snapshot(
+    state: State<'_, AppState>,
+    meeting_id: Uuid,
+    history: bool,
+) -> Result<serde_json::Value, String> {
+    let seconds = {
+        let owner = state
+            .meeting_recording_owner
+            .try_lock()
+            .map_err(|_| "录音状态正在变化")?;
+        if owner.active_id != Some(meeting_id) {
+            return Err("录音已结束".into());
+        }
+        owner.clock.ok_or("录音时钟不可用")?.elapsed().as_secs_f64()
+    };
+    let mut rows = Vec::new();
+    if history {
+        let path = crate::meeting_journal::journal_path(
+            &default_data_dir().join("meetings"),
+            &meeting_id.to_string(),
+        );
+        for line in crate::meeting_journal::stable_lines(&path) {
+            rows.push(serde_json::json!({"meetingId":meeting_id, "segmentId":line.segment_id, "revision":-1,
+                "track":line.track,"startSeconds":line.start_seconds,"endSeconds":line.end_seconds,"text":line.text,"isFinal":true}));
+        }
+    }
+    Ok(serde_json::json!({"seconds":seconds,"rows":rows}))
+}
+
 #[tauri::command]
 pub async fn ask_live(
     state: State<'_, AppState>,
     meeting_id: String,
     question: String,
-    evidence: Vec<serde_json::Value>,
+    evidence: Vec<LiveEvidence>,
 ) -> Result<String, String> {
     use lumen_corrector::{CorrectRequest, DictionaryContext};
     let id = Uuid::parse_str(&meeting_id).map_err(|_| "无效的会议")?;

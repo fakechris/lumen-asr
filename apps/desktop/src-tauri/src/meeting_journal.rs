@@ -314,6 +314,14 @@ fn track_name(track: &str) -> &'static str {
 /// a winning empty text means the segment was retracted. A missing journal
 /// yields no lines.
 pub fn load_journal(path: &Path) -> Vec<LiveLine> {
+    replay(path, true)
+}
+
+pub fn stable_lines(path: &Path) -> Vec<LiveLine> {
+    replay(path, false)
+}
+
+fn replay(path: &Path, include_partial: bool) -> Vec<LiveLine> {
     let mut latest: HashMap<String, (u64, LiveLine)> = HashMap::new();
     let mut keep =
         |seq: u64, track: &str, segment_id: String, start: u64, end: u64, text: String| {
@@ -340,6 +348,9 @@ pub fn load_journal(path: &Path) -> Vec<LiveLine> {
                 text,
             } => keep(seq, &track, segment_id, start_ms, end_ms, text),
             JournalRecord::Checkpoint { seq, partials } => {
+                if !include_partial {
+                    continue;
+                }
                 for p in partials {
                     keep(seq, &p.track, p.segment_id, p.start_ms, p.end_ms, p.text);
                 }
@@ -474,6 +485,9 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         assert_eq!(raw.lines().count(), 4);
+        let stable = stable_lines(&path);
+        assert_eq!(stable.len(), 2);
+        assert_eq!(stable[1].text, "第二句");
         let lines = load_journal(&path);
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["第一句", "远端未完的话", "第二句"]);

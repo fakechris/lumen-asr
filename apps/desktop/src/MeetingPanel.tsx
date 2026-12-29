@@ -8,7 +8,7 @@ import type {
 } from "react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { LiveQuestions } from "./LiveQuestions";
 import { api } from "./api";
@@ -1254,7 +1254,7 @@ function RecordingBar({
           </button>
         </span>
       </div>
-      <LiveTranscript key={meetingId} seconds={seconds} meetingId={meetingId} models={models} onError={onError} />
+      <LiveTranscript key={meetingId} meetingId={meetingId} models={models} onError={onError} />
     </div>
   );
 }
@@ -1436,12 +1436,10 @@ function liveSpeakerIdentity(
 }
 
 function LiveTranscript({
-  seconds,
   meetingId,
   models,
   onError,
 }: {
-  seconds: number;
   meetingId: string;
   models: MeetingModels;
   onError: (e: string | null) => void;
@@ -1652,9 +1650,11 @@ function LiveTranscript({
   useEffect(() => {
     let un: (() => void) | undefined;
     let disposed = false;
+    const changed = new Set<string>();
     void listen<LiveEvent>("meeting-live-transcript", (e) => {
       const p = e.payload;
       if (p.meetingId !== meetingId) return; // stale worker / other recording
+      changed.add(p.segmentId);
       setActive(true);
       setSegments((prev) => {
         const current = prev.get(p.segmentId);
@@ -1668,6 +1668,17 @@ function LiveTranscript({
         return next;
       });
     }).then((fn) => {
+      if (!disposed) {
+        void invoke<{ rows: LiveEvent[] }>("live_snapshot", {meetingId, history:true}).then(({rows}) => {
+          if (disposed || !rows.length) return;
+          setActive(true);
+          setSegments(previous => {
+            const next = new Map(previous);
+            for (const row of rows) if (!changed.has(row.segmentId)) next.set(row.segmentId, row);
+            return next;
+          });
+        }).catch(() => { /* Live updates still work without a journal. */ });
+      }
       if (disposed) fn();
       else un = fn;
     });
@@ -1820,7 +1831,7 @@ function LiveTranscript({
           点行尾「标注」可记录谁在说 · 停止后生成带说话人最终稿
         </span>
       </div>
-      <LiveQuestions lines={ordered} meetingId={meetingId} seconds={seconds} clock={formatClock}
+      <LiveQuestions lines={ordered} meetingId={meetingId} clock={formatClock}
         speaker={id => {
           const line = segments.get(id)!;
           const boundary = boundaryForLine(annotations, line);
