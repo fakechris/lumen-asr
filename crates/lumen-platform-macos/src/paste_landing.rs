@@ -1,8 +1,9 @@
 //! Did a synthetic ⌘V actually reach the focused text field?
 //!
 //! Only editable fields that expose their contents through Accessibility can
-//! be checked. Everything else (terminals, many web editors, secure fields)
-//! yields [`Landing::Unknown`], which callers must treat like success:
+//! be checked. Detectable secure fields block dispatch. Other unreadable
+//! targets (terminals, many web editors)
+//! yield [`Landing::Unknown`], which callers must treat like success:
 //! unknown is not failed.
 
 /// What Accessibility reported about the focused field at one moment.
@@ -157,6 +158,17 @@ mod ax {
     }
 
     impl FocusedField {
+        pub(crate) fn secure() -> bool {
+            let Some(element) = focused_element() else {
+                return false;
+            };
+            let raw = element.as_CFTypeRef();
+            unsafe {
+                AXUIElementSetMessagingTimeout(raw, MESSAGING_TIMEOUT_SECS);
+            }
+            string_attribute(raw, "AXSubrole").as_deref() == Some("AXSecureTextField")
+        }
+
         /// `None` when there is no focused element, it is not an editable
         /// text field, it is a secure field, or it exposes neither its value
         /// nor its character count — all cases where landing is unknowable.

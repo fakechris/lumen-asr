@@ -92,11 +92,27 @@ pub enum RealtimeEvent {
 /// Result of a finished session.
 #[derive(Debug, Clone, Default)]
 pub struct RealtimeOutcome {
+    /// Mono input samples delivered to the pump before resampling.
+    pub input_samples: usize,
     /// All finalized utterances joined with a space (Chinese included — the
     /// providers already emit punctuation).
     pub text: String,
     /// The last partial snapshot (empty when every utterance finalized).
     pub trailing_partial: String,
+}
+
+impl RealtimeOutcome {
+    // The audio callback uses a bounded nonblocking tap. A final frame
+    // cannot account for samples that never reached the server.
+    pub(crate) fn verify_capture(self, recorded: usize) -> Result<Self, String> {
+        if self.input_samples != recorded {
+            return Err(format!(
+                "incomplete realtime audio: {} of {recorded} samples",
+                self.input_samples
+            ));
+        }
+        Ok(self)
+    }
 }
 
 /// A live realtime session. Drop closes the socket (best-effort).
@@ -166,7 +182,7 @@ impl RealtimeSession {
     /// Convenience wrapper over [`Self::finish_with`].
     #[allow(dead_code)] // exercised via finish_with in production; direct tests use it too
     pub async fn finish(self) -> Result<RealtimeOutcome, String> {
-        self.finish_with(&mut |_| {}).await
+        self.finish_with(&[], &mut |_| {}).await
     }
 
     /// [`Self::finish`] with a live tap into the drained events — the
@@ -174,6 +190,7 @@ impl RealtimeSession {
     /// capsule preview through this.
     pub async fn finish_with(
         mut self,
+        tail: &[u8],
         on_event: &mut (dyn FnMut(&RealtimeEvent) + Send),
     ) -> Result<RealtimeOutcome, String> {
         match self.provider.as_str() {
@@ -190,10 +207,9 @@ impl RealtimeSession {
                     .map_err(|e| format!("ws commit: {e}"))?;
             }
             "volcengine" => {
-                // End-of-stream: an empty packet whose sequence is the
-                // NEGATED next sequence (live-verified: after packet 74 the
-                // server expects -75, not -1).
-                let last = encode_last_packet(-(self.seq + 1));
+                // Include any residual audio with EOS so the final syllable
+                // and commit reach the remote decoder in a single frame.
+                let last = encode_last_packet(tail, -(self.seq + 1));
                 self.writer
                     .send(Message::Binary(last))
                     .await
@@ -535,6 +551,7 @@ impl RealtimeSession {
 
         let request_json = volc_payload(config);
         let confirmed = config.confirmed.clone();
+        let adaptive = config.preview_on_pause;
         let two_pass = config.two_pass;
         let mut writer = writer;
         writer
@@ -610,7 +627,10 @@ impl RealtimeSession {
                             break;
                         } else if !text.trim().is_empty() {
                             if let Some(sender) = confirmed.as_ref() {
-                                if let Some(prefix) = confirmed_prefix(&parsed.payload) {
+                                if let Some(mut prefix) = confirmed_prefix(&parsed.payload) {
+                                    if adaptive {
+                                        keep_complete_sentences(&mut prefix);
+                                    }
                                     // Repeated server snapshots must not displace a
                                     // newer pause draft in the shared worker queue.
                                     if prefix != last_confirmed {
@@ -618,6 +638,7 @@ impl RealtimeSession {
                                         sender.send_replace(Snapshot {
                                             text: prefix,
                                             preview: false,
+                                            confirmed_bytes: 0,
                                         });
                                     }
                                 }
@@ -711,6 +732,22 @@ fn volc_payload(config: &RealtimeConfig) -> serde_json::Value {
     request_json
 }
 
+// A definite audio segment can span several sentences and end mid-clause.
+// Retain a checked sentence boundary for later turns. The partial and final
+// transcripts still contain the entire clause, including any self-correction.
+fn keep_complete_sentences(prefix: &mut String) {
+    if prefix.ends_with('.') {
+        return;
+    }
+    if let Some((offset, mark)) = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, '。' | '！' | '？' | '!' | '?'))
+    {
+        prefix.truncate(offset + mark.len_utf8());
+    }
+}
+
 // With result_type=full, every update supersedes the previous snapshot.
 // Never append these utterances to the final transcript.
 fn confirmed_prefix(payload: &serde_json::Value) -> Option<String> {
@@ -784,16 +821,9 @@ fn encode_audio_packet(pcm16: &[u8], sequence: i32) -> Vec<u8> {
     frame
 }
 
-/// The end-of-stream marker: an empty audio packet carrying the LAST flag
-/// on top of the normal sequence.
-fn encode_last_packet(sequence: i32) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(12);
-    frame.push(header_byte0());
-    frame.push((MSG_AUDIO_ONLY << 4) | FLAG_SEQ | FLAG_LAST);
-    frame.push(0);
-    frame.push(0);
-    frame.extend_from_slice(&sequence.to_be_bytes());
-    frame.extend_from_slice(&0u32.to_be_bytes());
+fn encode_last_packet(tail: &[u8], sequence: i32) -> Vec<u8> {
+    let mut frame = encode_audio_packet(tail, sequence);
+    frame[1] |= FLAG_LAST;
     frame
 }
 
@@ -1020,7 +1050,7 @@ mod tests {
 
     #[test]
     fn last_packet_sets_the_last_flag_on_the_negated_sequence() {
-        let last = encode_last_packet(-75);
+        let last = encode_last_packet(&[], -75);
         assert_eq!(last[0], 0x11);
         assert_eq!(last[1], 0x23); // audio-only + seq + last
         assert_eq!(
@@ -1416,6 +1446,14 @@ impl Pause {
         }
     }
 
+    // A short trailing pause is meaningful once the user has released the
+    // hotkey. No further partial is guaranteed before the final response.
+    fn release(&self, rate: u32, text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
+        if self.voiced && rate > 0 && self.quiet >= rate as usize / 5 {
+            offer_preview(text, sender);
+        }
+    }
+
     fn submit(&mut self, text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
         let text = text.trim();
         if !self.ready || text.is_empty() {
@@ -1436,9 +1474,20 @@ fn offer_preview(text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
         if previous.text.starts_with(text) {
             return false;
         }
+        let boundary = if previous.preview {
+            previous.confirmed_bytes
+        } else {
+            previous.text.len()
+        };
+        let confirmed_bytes = previous
+            .text
+            .get(..boundary)
+            .filter(|prefix| text.starts_with(*prefix))
+            .map_or(0, str::len);
         *previous = Snapshot {
             text: text.to_owned(),
             preview: true,
+            confirmed_bytes,
         };
         true
     });
@@ -1464,6 +1513,7 @@ async fn run_pump_inner(
     let mut input_rate = 44_100u32;
 
     let mut draining = false;
+    let mut input_samples = 0usize;
     let mut pause = Pause::default();
     let preview = config
         .confirmed
@@ -1473,6 +1523,7 @@ async fn run_pump_inner(
         tokio::select! {
             chunk = chunk_rx.recv() => match chunk {
                 Some(chunk) => {
+                    input_samples += chunk.samples.len();
                     if chunk.sample_rate > 0 {
                         input_rate = chunk.sample_rate;
                     }
@@ -1488,9 +1539,11 @@ async fn run_pump_inner(
                     while pcm16_buffer.len() >= chunk_bytes {
                         let rest = pcm16_buffer.split_off(chunk_bytes);
                         let chunk = std::mem::replace(&mut pcm16_buffer, rest);
-                        if let Err(error) = session.send_audio(&chunk).await {
-                            return Err(format!("realtime send: {error}"));
-                        }
+                        // Do not park the bridge behind an unwritable socket.
+                        // Capture continues independently for batch recovery.
+                        tokio::time::timeout(Duration::from_secs(5), session.send_audio(&chunk))
+                            .await.map_err(|_| "realtime audio send timeout".to_owned())?
+                            .map_err(|error|format!("realtime send: {error}"))?;
                     }
                 }
                 None => break, // capture stopped (tap dropped)
@@ -1535,8 +1588,11 @@ async fn run_pump_inner(
             }
         }
     }
-    // Flush the tail and collect the final transcript.
-    if !pcm16_buffer.is_empty() {
+    if let Some(sender) = preview {
+        pause.release(input_rate, &partial.lock(), sender);
+    }
+    let combine_tail = config.provider == "volcengine" && config.two_pass;
+    if !combine_tail && !pcm16_buffer.is_empty() {
         if let Err(error) = session.send_audio(&pcm16_buffer).await {
             return Err(format!("realtime send tail: {error}"));
         }
@@ -1554,7 +1610,11 @@ async fn run_pump_inner(
             }
         }
     };
-    session.finish_with(&mut forward).await
+    let mut outcome = session
+        .finish_with(if combine_tail { &pcm16_buffer } else { &[] }, &mut forward)
+        .await?;
+    outcome.input_samples = input_samples;
+    Ok(outcome)
 }
 
 fn resampler_input_rate(resampler: &LinearResampler) -> u32 {
@@ -2093,6 +2153,52 @@ mod two_pass_tests {
     }
 
     #[test]
+    fn a_nonempty_final_is_invalid_when_the_capture_and_stream_diverge() {
+        let result = RealtimeOutcome {
+            text: "complete sentence.".into(),
+            input_samples: 16000,
+            ..Default::default()
+        };
+        assert!(result.clone().verify_capture(16320).is_err());
+        assert!(result.clone().verify_capture(15999).is_err());
+        assert_eq!(
+            result.verify_capture(16000).unwrap().text,
+            "complete sentence."
+        );
+    }
+
+    #[test]
+    fn release_can_use_a_short_pause_without_waiting_for_another_packet() {
+        let (sender, rx) = tokio::sync::watch::channel(Snapshot::default());
+        let mut pause = Pause::default();
+        pause.push(&[0.1; 320], 16000);
+        pause.release(16000, "明天", &sender);
+        assert!(rx.borrow().text.is_empty());
+        pause.push(&[0.0; 3200], 16000);
+        pause.submit("明天开会", &sender);
+        assert!(rx.borrow().text.is_empty());
+        pause.release(16000, "明天开会", &sender);
+        assert!(rx.borrow().preview);
+        assert_eq!(rx.borrow().text, "明天开会");
+        sender.send_replace("明天开会。".into());
+        pause.release(16000, "明天开会", &sender);
+        assert!(!rx.borrow().preview);
+    }
+
+    #[test]
+    fn only_verbatim_confirmations_survive_successive_previews() {
+        let (sender, rx) = tokio::sync::watch::channel(Snapshot::from("明天。"));
+        for text in ["明天。下", "明天。下午见"] {
+            offer_preview(text, &sender);
+            assert_eq!(rx.borrow().confirmed_bytes, "明天。".len());
+        }
+        offer_preview("后天。下午见", &sender);
+        assert_eq!(rx.borrow().confirmed_bytes, 0);
+        offer_preview("明天。下午见。", &sender);
+        assert_eq!(rx.borrow().confirmed_bytes, 0);
+    }
+
+    #[test]
     fn one_preview_per_voiced_pause_without_downgrading_a_confirmation() {
         let (sender, rx) = tokio::sync::watch::channel(Snapshot::default());
         let mut pause = Pause::default();
@@ -2141,6 +2247,21 @@ mod two_pass_tests {
             {"text":"明天开会。","definite":true},
             {"text":"先别发","definite":false}
         ]}})
+    }
+
+    #[test]
+    fn confirmed_clause_preserves_the_last_complete_sentence_for_reuse() {
+        for (text, expected) in [
+            ("已经送达。今天，", "已经送达。"),
+            ("已经送达。要改吗？日期是", "已经送达。要改吗？"),
+            ("温度 23.5，", "温度 23.5，"),
+            ("先等等。Next.", "先等等。Next."),
+            ("未结束", "未结束"),
+        ] {
+            let mut prefix = text.to_string();
+            keep_complete_sentences(&mut prefix);
+            assert_eq!(prefix, expected);
+        }
     }
 
     #[test]
@@ -2218,6 +2339,10 @@ mod two_pass_tests {
             loop {
                 let frame = ws.next().await.unwrap().unwrap().into_data();
                 if frame[1] & FLAG_LAST != 0 {
+                    assert_eq!(i32::from_be_bytes(frame[4..8].try_into().unwrap()), -5);
+                    assert_eq!(u32::from_be_bytes(frame[8..12].try_into().unwrap()), 26);
+                    assert_eq!(frame.len(), 12 + 26);
+                    audio += frame.len() - 12;
                     break;
                 }
                 if audio == 0 {
@@ -2255,6 +2380,7 @@ mod two_pass_tests {
         tx.send_replace(Snapshot {
             text: "明天开会。先别发".into(),
             preview: true,
+            confirmed_bytes: 0,
         });
         tap.send(lumen_asr::LiveChunk {
             sample_rate: 16000,
@@ -2277,6 +2403,7 @@ mod two_pass_tests {
             "a repeated confirmation displaced the pause draft"
         );
         if !close_early {
+            assert_eq!(outcome.as_ref().unwrap().input_samples, 4813);
             let expected = if preview_on_pause {
                 "明天开会。先别发通知"
             } else {

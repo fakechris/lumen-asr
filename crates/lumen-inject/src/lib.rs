@@ -10,6 +10,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum InjectError {
+    #[error("secure input field")]
+    SecureField,
+    #[error("clipboard ownership changed before paste")]
+    ClipboardChanged,
     #[error("all strategies failed: {0}")]
     AllFailed(String),
     #[error("not supported: {0}")]
@@ -102,7 +106,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
             });
         }
 
-        match self.policy.mode {
+        let result = match self.policy.mode {
             InjectMode::CopyOnly => {
                 self.backend.copy_only(text).await?;
                 Ok(InsertOutcome {
@@ -115,6 +119,15 @@ impl<B: TextInjectorBackend> TextInjector<B> {
             InjectMode::Ax => self.try_ax(text).await,
             InjectMode::Type => self.try_type(text).await,
             InjectMode::Auto => self.try_auto(text).await,
+        };
+        // Return a terminal no-write receipt so callers won't copy on error.
+        match result {
+            Err(InjectError::SecureField) => Ok(InsertOutcome {
+                strategy: InsertStrategy::None,
+                restored_clipboard: false,
+                paste_not_landed: false,
+            }),
+            other => other,
         }
     }
 
@@ -145,7 +158,9 @@ impl<B: TextInjectorBackend> TextInjector<B> {
             };
             match result {
                 Ok(o) => return Ok(o),
-                Err(error @ InjectError::PartialInput(_)) => return Err(error),
+                Err(error @ (InjectError::PartialInput(_) | InjectError::SecureField)) => {
+                    return Err(error)
+                }
                 Err(e) => {
                     tracing::warn!(?strategy, error = %e, "inject strategy failed");
                     errors.push(format!("{strategy:?}: {e}"));
@@ -165,6 +180,13 @@ impl<B: TextInjectorBackend> TextInjector<B> {
             Ok(()) => Ok(InsertOutcome {
                 strategy: InsertStrategy::Paste,
                 restored_clipboard: self.policy.preserve_clipboard,
+                paste_not_landed: false,
+            }),
+            // A newer clipboard write belongs to the user. Neither paste it
+            // nor overwrite it through an automatic copy fallback.
+            Err(InjectError::ClipboardChanged) => Ok(InsertOutcome {
+                strategy: InsertStrategy::None,
+                restored_clipboard: false,
                 paste_not_landed: false,
             }),
             Err(InjectError::NotLanded(reason)) => {
@@ -241,6 +263,42 @@ impl TextInjectorBackend for StubInjectorBackend {
 mod tests {
     use super::*;
 
+    struct SecureBackend(bool);
+
+    #[async_trait]
+    impl TextInjectorBackend for SecureBackend {
+        async fn paste_with_restore(&self, _: &str, _: bool) -> Result<(), InjectError> {
+            assert!(self.0);
+            Err(InjectError::SecureField)
+        }
+        async fn type_unicode(&self, _: &str) -> Result<(), InjectError> {
+            assert!(!self.0);
+            Err(InjectError::SecureField)
+        }
+        async fn ax_insert(&self, _: &str) -> Result<(), InjectError> {
+            panic!("secure field must stop fallback")
+        }
+        async fn copy_only(&self, _: &str) -> Result<(), InjectError> {
+            panic!("secure field must stop fallback")
+        }
+    }
+
+    #[tokio::test]
+    async fn secure_field_stops_both_auto_sequences_without_copying() {
+        for paste_first in [true, false] {
+            let policy = InsertPolicy {
+                paste_first,
+                ..InsertPolicy::default()
+            };
+            let result = TextInjector::new(SecureBackend(paste_first), policy)
+                .insert("hi")
+                .await
+                .unwrap();
+            assert_eq!(result.strategy, InsertStrategy::None);
+            assert!(!result.paste_not_landed);
+        }
+    }
+
     struct PartialPasteBackend;
 
     #[async_trait]
@@ -266,7 +324,9 @@ mod tests {
         }
     }
 
-    struct NotLandedPasteBackend;
+    struct NotLandedPasteBackend {
+        lost_clipboard: bool,
+    }
 
     #[async_trait]
     impl TextInjectorBackend for NotLandedPasteBackend {
@@ -275,6 +335,9 @@ mod tests {
             _text: &str,
             _preserve: bool,
         ) -> Result<(), InjectError> {
+            if self.lost_clipboard {
+                return Err(InjectError::ClipboardChanged);
+            }
             Err(InjectError::NotLanded("field unchanged after retry".into()))
         }
 
@@ -292,10 +355,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clipboard_replaced_during_paste_stops_without_typing_or_copying() {
+        let inj = TextInjector::new(
+            NotLandedPasteBackend {
+                lost_clipboard: true,
+            },
+            InsertPolicy::default(),
+        );
+        let out = inj.insert("text").await.unwrap();
+        assert_eq!(out.strategy, InsertStrategy::None);
+        assert!(!out.restored_clipboard && !out.paste_not_landed);
+    }
+
+    #[tokio::test]
     async fn paste_that_did_not_land_reports_clipboard_copy_without_fallback() {
         for mode in [InjectMode::Auto, InjectMode::Paste] {
             let inj = TextInjector::new(
-                NotLandedPasteBackend,
+                NotLandedPasteBackend {
+                    lost_clipboard: false,
+                },
                 InsertPolicy {
                     mode,
                     ..InsertPolicy::default()

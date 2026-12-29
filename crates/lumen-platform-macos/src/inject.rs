@@ -37,10 +37,41 @@ use std::time::{Duration, Instant};
 
 pub struct MacTextInjectorBackend;
 
+impl MacTextInjectorBackend {
+    pub fn secure_field_focused() -> bool {
+        FocusedField::secure()
+    }
+
+    pub fn for_process(pid: Option<u32>) -> impl TextInjectorBackend {
+        ProcessInjector(pid)
+    }
+}
+
+struct ProcessInjector(Option<u32>);
+
+#[async_trait]
+impl TextInjectorBackend for ProcessInjector {
+    async fn paste_with_restore(&self, text: &str, preserve: bool) -> Result<(), InjectError> {
+        paste_with_restore_sync(text, preserve, self.0)
+    }
+
+    async fn ax_insert(&self, text: &str) -> Result<(), InjectError> {
+        MacTextInjectorBackend.ax_insert(text).await
+    }
+
+    async fn type_unicode(&self, text: &str) -> Result<(), InjectError> {
+        type_unicode_sync(text, self.0)
+    }
+
+    async fn copy_only(&self, text: &str) -> Result<(), InjectError> {
+        MacTextInjectorBackend.copy_only(text).await
+    }
+}
+
 #[async_trait]
 impl TextInjectorBackend for MacTextInjectorBackend {
     async fn paste_with_restore(&self, text: &str, preserve: bool) -> Result<(), InjectError> {
-        paste_with_restore_sync(text, preserve)
+        paste_with_restore_sync(text, preserve, None)
     }
 
     async fn ax_insert(&self, text: &str) -> Result<(), InjectError> {
@@ -52,7 +83,7 @@ impl TextInjectorBackend for MacTextInjectorBackend {
     }
 
     async fn type_unicode(&self, text: &str) -> Result<(), InjectError> {
-        type_unicode_sync(text)
+        type_unicode_sync(text, None)
     }
 
     async fn copy_only(&self, text: &str) -> Result<(), InjectError> {
@@ -60,28 +91,82 @@ impl TextInjectorBackend for MacTextInjectorBackend {
     }
 }
 
-fn paste_with_restore_sync(text: &str, preserve: bool) -> Result<(), InjectError> {
+fn paste_with_restore_sync(
+    text: &str,
+    preserve: bool,
+    expected: Option<u32>,
+) -> Result<(), InjectError> {
     if text.is_empty() {
         return Ok(());
     }
 
+    let target =
+        expected.or_else(|| crate::frontmost_target_native().and_then(|app| app.process_id));
     wait_hotkey_modifiers_clear(Duration::from_millis(400));
 
+    if FocusedField::secure() {
+        return Err(InjectError::SecureField);
+    }
     let previous = preserve.then(ClipboardSnapshot::capture);
 
     let our_change = set_clipboard(text)?;
-    // Pasteboard readiness.
-    thread::sleep(Duration::from_millis(40));
+    // A successful synchronous string write is ready for a directly
+    // addressed editor. Keep the compatibility delay for generic HID.
+    let written = Instant::now();
     // Read the focused field right before the paste so the comparison sees
     // only what the paste changed.
     let field = FocusedField::capture();
-    simulate_cmd_v(PasteRoute::Hid)?;
+    let current = crate::frontmost_target_native().and_then(|app| app.process_id);
+    let route = paste_route(target, current, field.as_ref().and_then(FocusedField::pid));
+    if matches!(route, Some(PasteRoute::Hid)) {
+        thread::sleep(Duration::from_millis(40).saturating_sub(written.elapsed()));
+    }
+    let check_secure = || {
+        if !FocusedField::secure() {
+            return Ok(());
+        }
+        if clipboard_change_count() == our_change {
+            if let Some(snapshot) = previous.as_ref() {
+                if let Err(error) = snapshot.restore() {
+                    tracing::warn!(%error, "clipboard restore failed");
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                NSPasteboard::generalPasteboard().clearContents();
+            }
+        }
+        Err(InjectError::SecureField)
+    };
+    check_secure()?;
+    // A PID alone cannot distinguish two editors in the same window.
+    // Compare observable contents and selection again before dispatch.
+    let changed = field
+        .as_ref()
+        .is_some_and(|field| field.check() != Landing::NotLanded);
+    if clipboard_change_count() != our_change {
+        return Err(InjectError::ClipboardChanged);
+    }
+    if changed {
+        return Err(InjectError::NotLanded(
+            "field or selection changed before paste".into(),
+        ));
+    }
+    let Some(route) = route.filter(|_| {
+        target.is_none()
+            || target == crate::frontmost_target_native().and_then(|app| app.process_id)
+    }) else {
+        return Err(InjectError::NotLanded("focus changed before paste".into()));
+    };
+    simulate_cmd_v(route)?;
 
     if let Some(field) = field.as_ref() {
         let mut retried = false;
         loop {
             let landing = await_landing(field, text);
             let clipboard_ours = clipboard_change_count() == our_change;
+            if landing == Landing::NotLanded && !clipboard_ours {
+                return Err(InjectError::ClipboardChanged);
+            }
             match next_paste_step(landing, clipboard_ours, retried) {
                 PasteStep::Finish => {
                     tracing::debug!(?landing, retried, "paste landing check done");
@@ -89,10 +174,19 @@ fn paste_with_restore_sync(text: &str, preserve: bool) -> Result<(), InjectError
                 }
                 PasteStep::Retry => {
                     retried = true;
-                    // The HID post can be swallowed (secure input, a modifier
-                    // the OS still considers down); post straight to the app
-                    // that owns the field instead.
-                    let route = field.pid().map_or(PasteRoute::Hid, PasteRoute::Pid);
+                    // A delayed first paste or a focus change must not
+                    // turn into a second write to another editor.
+                    let current = crate::frontmost_target_native().and_then(|app| app.process_id);
+                    let Some(route) = paste_route(target, current, field.pid()) else {
+                        return Err(InjectError::NotLanded("focus changed before retry".into()));
+                    };
+                    if field.check() != Landing::NotLanded {
+                        break;
+                    }
+                    check_secure()?;
+                    if clipboard_change_count() != our_change {
+                        return Err(InjectError::ClipboardChanged);
+                    }
                     tracing::warn!(
                         ?route,
                         "paste did not change the focused field; retrying once"
@@ -160,6 +254,10 @@ struct FocusedField;
 
 #[cfg(not(target_os = "macos"))]
 impl FocusedField {
+    fn secure() -> bool {
+        false
+    }
+
     fn capture() -> Option<Self> {
         None
     }
@@ -378,6 +476,22 @@ enum PasteRoute {
     Pid(i32),
 }
 
+// Route directly only when the editable field and the frontmost app
+// agree. Web content can be owned by another process.
+fn paste_route(
+    target: Option<u32>,
+    current: Option<u32>,
+    field: Option<i32>,
+) -> Option<PasteRoute> {
+    if target.is_some() && target != current {
+        return None;
+    }
+    match field {
+        Some(pid) if pid > 0 && Some(pid as u32) == current => Some(PasteRoute::Pid(pid)),
+        _ => Some(PasteRoute::Hid),
+    }
+}
+
 /// Simulate ⌘V via CGEvent (requires Accessibility).
 fn simulate_cmd_v(route: PasteRoute) -> Result<(), InjectError> {
     #[cfg(target_os = "macos")]
@@ -418,7 +532,7 @@ fn simulate_cmd_v(route: PasteRoute) -> Result<(), InjectError> {
 }
 
 /// Insert by synthesizing Unicode key events at the current key focus.
-fn type_unicode_sync(text: &str) -> Result<(), InjectError> {
+fn type_unicode_sync(text: &str, target: Option<u32>) -> Result<(), InjectError> {
     #[cfg(target_os = "macos")]
     {
         use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -434,7 +548,7 @@ fn type_unicode_sync(text: &str) -> Result<(), InjectError> {
         for ch in text.chars() {
             buf.push(ch);
             if ch.is_whitespace() || buf.chars().count() >= 8 {
-                post_unicode_chunk(&source, &buf)?;
+                post_unicode_chunk(&source, &buf, target)?;
                 buf.clear();
                 if ch == '\n' {
                     thread::sleep(Duration::from_millis(4));
@@ -442,13 +556,13 @@ fn type_unicode_sync(text: &str) -> Result<(), InjectError> {
             }
         }
         if !buf.is_empty() {
-            post_unicode_chunk(&source, &buf)?;
+            post_unicode_chunk(&source, &buf, target)?;
         }
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = text;
+        let _ = (text, target);
         Err(InjectError::NotSupported("not macOS".into()))
     }
 }
@@ -457,6 +571,7 @@ fn type_unicode_sync(text: &str) -> Result<(), InjectError> {
 fn post_unicode_chunk(
     source: &core_graphics::event_source::CGEventSource,
     chunk: &str,
+    target: Option<u32>,
 ) -> Result<(), InjectError> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 
@@ -466,7 +581,17 @@ fn post_unicode_chunk(
     event.set_string_from_utf16_unchecked(&utf16);
     // Explicit empty flags so leftover Alt/Shift state is not applied.
     event.set_flags(CGEventFlags::empty());
-    event.post(CGEventTapLocation::HID);
+    if FocusedField::secure() {
+        return Err(InjectError::SecureField);
+    }
+    if let Some(pid) = target {
+        if crate::frontmost_target_native().and_then(|app| app.process_id) != Some(pid) {
+            return Err(InjectError::PartialInput("typing target changed".into()));
+        }
+        event.post_to_pid(pid as i32);
+    } else {
+        event.post(CGEventTapLocation::HID);
+    }
     Ok(())
 }
 
@@ -535,6 +660,21 @@ mod macos_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn target_routing_checks_process_identity_before_posting() {
+        use super::{paste_route, PasteRoute};
+        assert!(matches!(
+            paste_route(Some(10), Some(10), Some(10)),
+            Some(PasteRoute::Pid(10))
+        ));
+        assert!(matches!(
+            paste_route(Some(10), Some(10), Some(12)),
+            Some(PasteRoute::Hid)
+        ));
+        assert!(paste_route(Some(10), Some(12), Some(12)).is_none());
+        assert!(paste_route(Some(10), None, None).is_none());
+    }
+
     use super::{restore_decision, RestoreDecision};
 
     #[test]

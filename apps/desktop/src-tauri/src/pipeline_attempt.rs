@@ -417,16 +417,22 @@ pub(crate) fn record_correction(
     let text = result.text.trim().to_string();
     let outcome_identity = corrector_outcome_identity(run, result.model_applied);
     let engine = outcome_identity.engine;
-    let fallback_reason = outcome_identity.fallback.then(|| {
-        result
-            .fallback_reason
-            .map(|value| value.as_str())
-            .unwrap_or("model_not_applied")
-            .to_owned()
-    });
+    let partial_timeout = result.model_applied
+        && result.fallback_reason == Some(lumen_corrector::CorrectorFallbackReason::Timeout);
+    let fallback_reason = if partial_timeout {
+        Some("tail_timeout".to_owned())
+    } else {
+        outcome_identity.fallback.then(|| {
+            result
+                .fallback_reason
+                .map(|value| value.as_str())
+                .unwrap_or("model_not_applied")
+                .to_owned()
+        })
+    };
     attempt.corrected = Some(text.clone());
     attempt.pipeline_identity.corrector_engine = engine.clone();
-    attempt.pipeline_metrics.corrector_fallback = outcome_identity.fallback;
+    attempt.pipeline_metrics.corrector_fallback = outcome_identity.fallback || partial_timeout;
     attempt.pipeline_metrics.corrector_candidate = result.discarded_text.and_then(|value| {
         let trimmed = value.trim().to_string();
         if trimmed.is_empty() || trimmed == text {
@@ -633,6 +639,25 @@ mod tests {
     use lumen_store::{AttemptStatus, DictationAttemptRecord, PipelineStage};
     use std::time::Instant;
     use uuid::Uuid;
+
+    #[test]
+    fn tail_timeout_records_both_applied_model_and_fallback() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.corrector.enabled = true;
+        cfg.corrector.provider = "minimax".into();
+        let run = crate::corrector_svc::run_identity(&cfg, lumen_prompts::IntentSpec::Default);
+        let mut attempt = DictationAttemptRecord::new(Uuid::new_v4());
+        let mut result = lumen_corrector::preprocess_only("前文。尾句", &Default::default());
+        result.model_applied = true;
+        result.fallback_reason = Some(lumen_corrector::CorrectorFallbackReason::Timeout);
+        let out = super::record_correction(&mut attempt, &run, result.into());
+        assert!(out.model_applied && attempt.pipeline_metrics.corrector_fallback);
+        assert_eq!(out.fallback_reason.as_deref(), Some("tail_timeout"));
+        assert_eq!(
+            attempt.pipeline_metrics.stage_issues[0].message,
+            "tail_timeout"
+        );
+    }
 
     fn captured_projection() -> CorrectorContextProjection {
         CorrectorContextProjection {
