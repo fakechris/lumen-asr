@@ -30,8 +30,11 @@ const EDITOR_CONTEXT_LIMIT: usize = 1_500;
 const EDITOR_FIELD_LIMIT: usize = 3_500;
 const VISIBLE_BLOCK_LIMIT: usize = 10;
 const VISIBLE_TEXT_LIMIT: usize = 2_000;
+#[cfg(not(test))]
 const KEYCHAIN_INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = "com.lumenopen.asr.context";
+#[cfg(not(test))]
 const KEYCHAIN_ACCOUNT: &str = "capture-key-v1";
 
 pub(crate) fn remove_capture_artifacts(capture_id: Uuid) -> Result<bool, String> {
@@ -1096,6 +1099,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// Test AppState constructors must never query or create a login keychain item.
+// Keep the production callbacks out of the test binary, even with overrides.
+#[cfg(test)]
+fn initialize_sealer(_root: &Path) -> (Option<Arc<ContextSealer>>, String, Option<String>) {
+    (
+        Some(Arc::new(ContextSealer::from_key([17_u8; 32]))),
+        "chacha20_poly1305:test".to_owned(),
+        None,
+    )
+}
+
+#[cfg(not(test))]
 fn initialize_sealer(root: &Path) -> (Option<Arc<ContextSealer>>, String, Option<String>) {
     initialize_sealer_with_timeout(
         root,
@@ -1218,7 +1233,7 @@ fn keychain_initialization_timeout(
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(not(test), target_os = "macos"))]
 fn read_existing_macos_keychain() -> Result<ExistingKeychainKey, String> {
     use security_framework::passwords::get_generic_password;
     use security_framework_sys::base::errSecItemNotFound;
@@ -1235,7 +1250,7 @@ fn read_existing_macos_keychain() -> Result<ExistingKeychainKey, String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(test), not(target_os = "macos")))]
 fn read_existing_macos_keychain() -> Result<ExistingKeychainKey, String> {
     Err("macOS Keychain is unavailable on this platform".to_owned())
 }
@@ -1401,13 +1416,21 @@ mod tests {
     }
 
     fn test_recorder(config: &ContextCaptureConfig, root: &Path) -> ContextRecorder {
-        ContextRecorder::new_with_components(
-            config,
-            root,
-            Some(Arc::new(ContextSealer::from_key([17_u8; 32]))),
-            "chacha20_poly1305:test".to_owned(),
-            None,
-        )
+        ContextRecorder::new(config, root)
+    }
+
+    #[test]
+    fn test_recorder_uses_only_an_in_memory_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let recorder = test_recorder(&ContextCaptureConfig::default(), directory.path());
+        assert_eq!(recorder.encryption, "chacha20_poly1305:test");
+        assert!(recorder.sealer.is_some());
+        assert_eq!(
+            std::fs::read_dir(directory.path().join("context"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]
