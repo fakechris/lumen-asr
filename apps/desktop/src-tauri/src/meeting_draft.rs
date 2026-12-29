@@ -191,6 +191,14 @@ pub fn spawn_draft_minutes(app: AppHandle, meeting_id: Uuid, lines: Vec<LiveLine
         .flatten()
         .map(|m| m.notes)
         .unwrap_or_default();
+        let template_name = with_store(&app, |s| {
+            Ok(crate::meeting_cmd::frozen_style(
+                s,
+                meeting_id,
+                &template_name,
+            ))
+        })
+        .unwrap_or(template_name);
         let template = crate::meeting_cmd::resolve_minutes_template(&template_name);
         let started = std::time::Instant::now();
         let minutes = match lumen_meeting::minutes::generate_minutes(

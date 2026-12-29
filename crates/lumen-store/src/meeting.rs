@@ -75,6 +75,58 @@ fn insert_enroll_conflict_on(
 impl Store {
     // ----- meetings ---------------------------------------------------------
 
+    pub fn link_series(&self, id: Uuid, series: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO meeting_styles(meeting_id,series) VALUES(?1,?2)
+          ON CONFLICT(meeting_id) DO UPDATE SET series=excluded.series WHERE resolved IS NULL AND series IS NULL",
+          params![id.to_string(),series])?;
+        Ok(())
+    }
+
+    pub fn meeting_style(&self, id: Uuid) -> Result<(bool, Option<String>, Option<String>)> {
+        Ok(self.conn.query_row("SELECT m.series IS NOT NULL,coalesce(m.resolved,m.selected),s.template
+          FROM meeting_styles m LEFT JOIN series_styles s ON m.series=s.series WHERE m.meeting_id=?1",
+          [id.to_string()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?.unwrap_or_default())
+    }
+
+    pub fn choose_style(&self, id: Uuid, series: bool, name: Option<&str>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = id.to_string();
+        let active: bool = tx.query_row(
+            "SELECT status='recording' FROM meetings WHERE id=?1",
+            [&id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(active, "录音已结束");
+        if series {
+            let key: String = tx.query_row(
+                "SELECT series FROM meeting_styles WHERE meeting_id=?1 AND resolved IS NULL",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if let Some(name) = name {
+                tx.execute(
+                    "INSERT OR REPLACE INTO series_styles(series,template) VALUES(?1,?2)",
+                    params![key, name],
+                )?;
+            } else {
+                tx.execute("DELETE FROM series_styles WHERE series=?1", [key])?;
+            }
+        } else {
+            let changed=tx.execute("INSERT INTO meeting_styles(meeting_id,selected) VALUES(?1,?2)
+              ON CONFLICT(meeting_id) DO UPDATE SET selected=excluded.selected WHERE resolved IS NULL",params![id,name])?;
+            anyhow::ensure!(changed == 1, "模板已锁定");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Both draft and final readers use the winning choice, including after restart.
+    pub fn freeze_style(&self, id: Uuid, name: &str) -> Result<String> {
+        Ok(self.conn.query_row("INSERT INTO meeting_styles(meeting_id,resolved) VALUES(?1,?2)
+          ON CONFLICT(meeting_id) DO UPDATE SET resolved=coalesce(resolved,excluded.resolved) RETURNING resolved",
+          params![id.to_string(),name],|r|r.get(0))?)
+    }
+
     /// Insert a new meeting row.
     pub fn create_meeting(&self, meeting: &Meeting) -> Result<()> {
         self.conn.execute(
@@ -1151,6 +1203,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn styles_survive_restart_and_isolate_series() {
+        let (dir, store) = open_store();
+        let id = Meeting::new();
+        store.create_meeting(&id).unwrap();
+        store.link_series(id.id, "one").unwrap();
+        store.choose_style(id.id, true, Some("weekly")).unwrap();
+        store.choose_style(id.id, false, Some("custom")).unwrap();
+        assert_eq!(
+            store.meeting_style(id.id).unwrap(),
+            (true, Some("custom".into()), Some("weekly".into()))
+        );
+        store.freeze_style(id.id, "custom").unwrap();
+        store
+            .update_meeting_status(id.id, MeetingStatus::Ready)
+            .unwrap();
+        drop(store);
+        let store = Store::open(dir.path().join("meeting.sqlite")).unwrap();
+        assert_eq!(store.freeze_style(id.id, "other").unwrap(), "custom");
+        for key in ["two", "one"] {
+            let m = Meeting::new();
+            store.create_meeting(&m).unwrap();
+            store.link_series(m.id, key).unwrap();
+            assert_eq!(store.meeting_style(m.id).unwrap().2.is_some(), key == "one");
+            store.choose_style(m.id, true, None).unwrap();
+            assert_eq!(store.meeting_style(m.id).unwrap().2, None);
+            store
+                .update_meeting_status(m.id, MeetingStatus::Ready)
+                .unwrap();
+        }
     }
 
     #[test]

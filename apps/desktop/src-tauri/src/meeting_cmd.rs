@@ -1440,6 +1440,11 @@ fn apply_calendar_event(
     // Atomic conditional write: only title an *untitled* meeting, so a title the
     // user sets between our read above and this write (e.g. renaming during
     // recording) is never clobbered.
+    if let Some(key) = &event.series {
+        store
+            .link_series(meeting_id, key)
+            .map_err(|e| e.to_string())?;
+    }
     let auto_titled = if event.title.trim().is_empty() {
         false
     } else {
@@ -2114,6 +2119,56 @@ pub fn list_minutes_templates() -> Vec<MinutesTemplateDto> {
         .collect()
 }
 
+fn pick_style(
+    store: &Store,
+    id: Uuid,
+    global: &str,
+) -> (bool, Option<String>, Option<String>, String) {
+    let (linked, selected, series) = store.meeting_style(id).unwrap_or_default();
+    let available = list_minutes_templates();
+    let choice = [selected.as_deref(), series.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|name| available.iter().any(|t| t.id.eq_ignore_ascii_case(name)))
+        .unwrap_or(global);
+    let effective = resolve_minutes_template(choice).name;
+    (linked, selected, series, effective)
+}
+
+pub(crate) fn frozen_style(store: &Store, id: Uuid, global: &str) -> String {
+    let name = pick_style(store, id, global).3;
+    store.freeze_style(id, &name).unwrap_or(name)
+}
+
+#[tauri::command]
+pub fn meeting_style(
+    state: State<'_, AppState>,
+    meeting_id: Uuid,
+    series: Option<bool>,
+    name: Option<String>,
+) -> Result<(bool, Option<String>, Option<String>, String), String> {
+    let global = state
+        .config
+        .lock()
+        .map_err(|_| "配置不可用")?
+        .meeting
+        .minutes_template
+        .clone();
+    if let Some(series) = series {
+        if name
+            .as_ref()
+            .is_some_and(|name| !list_minutes_templates().iter().any(|t| t.id == *name))
+        {
+            return Err("模板已移除".into());
+        }
+        with_store(&state, |s| {
+            s.choose_style(meeting_id, series, name.as_deref())
+                .map_err(|e| e.to_string())
+        })?;
+    }
+    with_store(&state, |s| Ok(pick_style(s, meeting_id, &global)))
+}
+
 /// Serialized minutes-template preference for the settings UI.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2760,7 +2815,11 @@ async fn process_meeting_pipeline(
         // template from `<data_dir>/minutes-templates/*.md`). Empty/unknown
         // names resolve to the built-in default, whose empty body keeps the
         // pre-template prompt.
-        template: Some(resolve_minutes_template(&minutes_template_name)),
+        template: Some(resolve_minutes_template(&frozen_style(
+            &store,
+            meeting_id,
+            &minutes_template_name,
+        ))),
     });
 
     // Feed the user's personal dictionary into the post-ASR correction pass

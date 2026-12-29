@@ -11,6 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api } from "./api";
+import { RecordingStyle } from "./RecordingStyle";
 import {
   useMeetingModels,
   type MeetingModels,
@@ -2158,6 +2159,7 @@ function RecordingWorkspace({
         />
       </div>
       <div className="meeting-rec-right">
+        <RecordingStyle key={meeting.id} meetingId={meeting.id} />
         <MeetingNotesEditor
           meetingId={meeting.id}
           initialNotes={meeting.notes}

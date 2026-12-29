@@ -850,6 +850,7 @@ pub fn run() {
             meeting_cmd::set_meeting_watchdog_config,
             meeting_cmd::get_meeting_audio_format,
             meeting_cmd::set_meeting_audio_format,
+            meeting_cmd::meeting_style,
             meeting_cmd::list_minutes_templates,
             meeting_cmd::get_minutes_template,
             meeting_cmd::set_minutes_template,
