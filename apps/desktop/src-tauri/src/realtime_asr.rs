@@ -19,6 +19,7 @@
 //! → `finish` (end-of-stream, drain to the final text). `next_event`
 //! surfaces partials for live UI between sends.
 
+use crate::incremental_revision::{Snapshot, MAX_SNAPSHOT_BYTES};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -54,7 +55,8 @@ pub struct RealtimeConfig {
     pub hotwords: Vec<String>,
     pub model: String,
     pub two_pass: bool,
-    pub confirmed: Option<tokio::sync::watch::Sender<String>>,
+    pub preview_on_pause: bool,
+    pub(crate) confirmed: Option<tokio::sync::watch::Sender<Snapshot>>,
 }
 
 impl Default for RealtimeConfig {
@@ -68,6 +70,7 @@ impl Default for RealtimeConfig {
             hotwords: Vec::new(),
             model: String::new(),
             two_pass: false,
+            preview_on_pause: false,
             confirmed: None,
         }
     }
@@ -543,6 +546,7 @@ impl RealtimeSession {
 
         tokio::spawn(async move {
             let mut finalized = false;
+            let mut last_confirmed = String::new();
             while let Some(frame) =
                 tokio::select! { frame=reader.next()=>frame, _=tx.closed()=>return }
             {
@@ -607,14 +611,15 @@ impl RealtimeSession {
                         } else if !text.trim().is_empty() {
                             if let Some(sender) = confirmed.as_ref() {
                                 if let Some(prefix) = confirmed_prefix(&parsed.payload) {
-                                    sender.send_if_modified(|old| {
-                                        if old == &prefix {
-                                            false
-                                        } else {
-                                            *old = prefix;
-                                            true
-                                        }
-                                    });
+                                    // Repeated server snapshots must not displace a
+                                    // newer pause draft in the shared worker queue.
+                                    if prefix != last_confirmed {
+                                        last_confirmed.clone_from(&prefix);
+                                        sender.send_replace(Snapshot {
+                                            text: prefix,
+                                            preview: false,
+                                        });
+                                    }
                                 }
                             }
                             let _ = tx.send(RealtimeEvent::Partial { text }).await;
@@ -710,24 +715,25 @@ fn volc_payload(config: &RealtimeConfig) -> serde_json::Value {
 // Never append these utterances to the final transcript.
 fn confirmed_prefix(payload: &serde_json::Value) -> Option<String> {
     let rows = payload.pointer("/result/utterances")?.as_array()?;
-    let mut prefix = String::new();
+    let full = payload.pointer("/result/text")?.as_str()?.trim_start();
+    let mut rest = full;
     for row in rows {
         if row.get("definite").and_then(|v| v.as_bool()) != Some(true) {
             break;
         }
-        prefix.push_str(row.get("text")?.as_str()?);
-        if prefix.len() > 8192 {
+        // The aggregate transcript can insert whitespace between utterances.
+        // Preserve those exact bytes and never skip non-whitespace characters.
+        let piece = row.get("text")?.as_str()?.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        rest = rest.trim_start().strip_prefix(piece)?;
+        if full.len() - rest.len() > MAX_SNAPSHOT_BYTES {
             return None;
         }
     }
-    let prefix = prefix.trim();
-    (!prefix.is_empty()
-        && payload
-            .pointer("/result/text")?
-            .as_str()?
-            .trim_start()
-            .starts_with(prefix))
-    .then(|| prefix.to_owned())
+    let length = full.len() - rest.len();
+    (length > 0).then(|| full[..length].to_owned())
 }
 
 const MSG_FULL_CLIENT: u8 = 0b0001;
@@ -1264,7 +1270,7 @@ type PartialSink = Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>;
 /// Handle to one live realtime dictation run. The owning task pumps the mic
 /// tap into the session and finishes it on `end`.
 pub struct RealtimeHandle {
-    pub revision: Option<crate::incremental_revision::Revision>,
+    pub(crate) revision: Option<crate::incremental_revision::Revision>,
     pub two_pass: bool,
     pub provider: String,
     pub started_at: std::time::Instant,
@@ -1385,6 +1391,59 @@ async fn run_pump(
     .await
 }
 
+/// Counts captured samples rather than wall time, so a blocked socket
+/// or a delayed audio callback cannot manufacture silence.
+#[derive(Default)]
+struct Pause {
+    voiced: bool,
+    quiet: usize,
+    ready: bool,
+}
+
+impl Pause {
+    fn push(&mut self, samples: &[f32], rate: u32) {
+        if samples.is_empty() || rate == 0 {
+            return;
+        }
+        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+        if energy >= crate::chunked_asr::VOICED_RMS.powi(2) {
+            self.voiced = true;
+            self.quiet = 0;
+            self.ready = false;
+        } else if self.voiced {
+            self.quiet = self.quiet.saturating_add(samples.len());
+            self.ready = self.quiet >= rate as usize / 2;
+        }
+    }
+
+    fn submit(&mut self, text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
+        let text = text.trim();
+        if !self.ready || text.is_empty() {
+            return;
+        }
+        offer_preview(text, sender);
+        self.voiced = false;
+        self.ready = false;
+    }
+}
+
+fn offer_preview(text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_SNAPSHOT_BYTES {
+        return;
+    }
+    sender.send_if_modified(|previous| {
+        if previous.text.starts_with(text) {
+            return false;
+        }
+        *previous = Snapshot {
+            text: text.to_owned(),
+            preview: true,
+        };
+        true
+    });
+}
+
 async fn run_pump_inner(
     config: RealtimeConfig,
     chunk_rx: &mut tokio::sync::mpsc::Receiver<lumen_asr::LiveChunk>,
@@ -1405,6 +1464,11 @@ async fn run_pump_inner(
     let mut input_rate = 44_100u32;
 
     let mut draining = false;
+    let mut pause = Pause::default();
+    let preview = config
+        .confirmed
+        .as_ref()
+        .filter(|_| config.two_pass && config.preview_on_pause);
     loop {
         tokio::select! {
             chunk = chunk_rx.recv() => match chunk {
@@ -1414,6 +1478,9 @@ async fn run_pump_inner(
                     }
                     if chunk.sample_rate != resampler_input_rate(&resampler) {
                         resampler = LinearResampler::new(input_rate, target_rate);
+                    }
+                    if preview.is_some() && !draining {
+                        pause.push(&chunk.samples, input_rate);
                     }
                     for sample in resampler.process(&chunk.samples) {
                         push_pcm16(&mut pcm16_buffer, sample);
@@ -1430,7 +1497,7 @@ async fn run_pump_inner(
             },
             signal = &mut *end, if !draining => {
                 if signal.is_err() { return Err("dictation cancelled".into()); }
-                // finish_realtime detaches the live tap before signalling.
+                // The stop path detaches the live tap before signalling.
                 // Wait for queued audio, including the last syllable.
                 draining = true;
             },
@@ -1462,6 +1529,11 @@ async fn run_pump_inner(
                 }
             }
         }
+        if !draining && pause.ready {
+            if let Some(sender) = preview {
+                pause.submit(&partial.lock(), sender);
+            }
+        }
     }
     // Flush the tail and collect the final transcript.
     if !pcm16_buffer.is_empty() {
@@ -1469,25 +1541,16 @@ async fn run_pump_inner(
             return Err(format!("realtime send tail: {error}"));
         }
     }
-    // Forward the post-release event stream into the preview: OpenAI's
-    // deltas arrive here (at commit), after the pump loop has exited.
-    let partial_for_finish = std::sync::Arc::clone(&partial);
-    let on_partial_for_finish = on_partial.as_ref().map(std::sync::Arc::clone);
-    let mut forward = move |event: &RealtimeEvent| {
+    // The server can finish decoding the tail after release, well before
+    // the second pass. Coalesce new previews while awaiting the final frame.
+    let mut forward = |event: &RealtimeEvent| {
         if let RealtimeEvent::Partial { text } = event {
-            let preview = {
-                let finalized = partial_for_finish.lock().clone();
-                if finalized.is_empty() {
-                    text.clone()
-                } else {
-                    // The pump's preview already contains finalized text;
-                    // the drain's partial replaces its streaming tail.
-                    text.clone()
-                }
-            };
-            *partial_for_finish.lock() = preview.clone();
-            if let Some(sink) = on_partial_for_finish.as_ref() {
-                sink(&preview);
+            if let Some(sender) = preview {
+                offer_preview(text, sender);
+            }
+            *partial.lock() = text.clone();
+            if let Some(sink) = on_partial.as_ref() {
+                sink(text);
             }
         }
     };
@@ -2030,6 +2093,29 @@ mod two_pass_tests {
     }
 
     #[test]
+    fn one_preview_per_voiced_pause_without_downgrading_a_confirmation() {
+        let (sender, rx) = tokio::sync::watch::channel(Snapshot::default());
+        let mut pause = Pause::default();
+        pause.push(&[0.0; 8000], 16000);
+        pause.submit("静音", &sender);
+        assert!(rx.borrow().text.is_empty());
+        pause.push(&[0.1; 320], 16000);
+        pause.push(&[0.0; 7999], 16000);
+        pause.submit("明天", &sender);
+        assert!(rx.borrow().text.is_empty());
+        pause.push(&[0.0], 16000);
+        pause.submit("明天开会", &sender);
+        assert!(rx.borrow().preview);
+        pause.submit("更多文字", &sender);
+        assert_eq!(rx.borrow().text, "明天开会");
+        sender.send_replace("明天开会。".into());
+        pause.push(&[0.1; 320], 16000);
+        pause.push(&[0.0; 8000], 16000);
+        pause.submit("明天开会", &sender);
+        assert!(!rx.borrow().preview);
+    }
+
+    #[test]
     fn version_routes_and_hotwords_are_separate() {
         let mut cfg = config();
         let (url, id) = volc_route(&cfg);
@@ -2069,6 +2155,18 @@ mod two_pass_tests {
         assert!(confirmed_prefix(&data).is_none());
     }
 
+    #[test]
+    fn confirmed_boundaries_preserve_spaces_without_crossing_an_edit() {
+        let mut data = json!({"result":{"text":"前句  下一句。未定","utterances":[
+            {"text":"前句","definite":true},
+            {"text":" 下一句。","definite":true},
+            {"text":"未定","definite":false}
+        ]}});
+        assert_eq!(confirmed_prefix(&data).as_deref(), Some("前句  下一句。"));
+        data["result"]["text"] = "前句别下一句。未定".into();
+        assert!(confirmed_prefix(&data).is_none());
+    }
+
     fn response(payload: serde_json::Value, last: bool) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(payload.to_string().as_bytes()).unwrap();
@@ -2089,15 +2187,16 @@ mod two_pass_tests {
         assert!(decode_server_frame(&response(json!("x".repeat(4 * 1024 * 1024)), true)).is_err());
     }
 
-    async fn replay(close_early: bool) -> Result<RealtimeOutcome, String> {
+    async fn replay(close_early: bool, preview_on_pause: bool) -> Result<RealtimeOutcome, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = config();
         cfg.base_url = format!(
             "ws://{}/api/v3/sauc/bigmodel_async",
             listener.local_addr().unwrap()
         );
-        let (tx, mut rx) = tokio::sync::watch::channel(String::new());
-        cfg.confirmed = Some(tx);
+        let (tx, mut rx) = tokio::sync::watch::channel(Snapshot::default());
+        cfg.confirmed = Some(tx.clone());
+        cfg.preview_on_pause = preview_on_pause;
         let server = tokio::spawn(async move {
             let (conn, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_hdr_async(conn, |r: &Request, res: Response| {
@@ -2121,9 +2220,20 @@ mod two_pass_tests {
                 if frame[1] & FLAG_LAST != 0 {
                     break;
                 }
+                if audio == 0 {
+                    ws.send(Message::Binary(response(preview(), false)))
+                        .await
+                        .unwrap();
+                }
                 audio += frame.len() - 12;
             }
             assert_eq!(audio, 2 * 4813, "the queued tail must be sent before EOS");
+            ws.send(Message::Binary(response(
+                json!({"result":{"text":"明天开会。先别发通知"}}),
+                false,
+            )))
+            .await
+            .unwrap();
             if close_early {
                 ws.close(None).await.unwrap();
             } else {
@@ -2141,18 +2251,39 @@ mod two_pass_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(&*rx.borrow_and_update(), "明天开会。");
+        assert_eq!(rx.borrow_and_update().text, "明天开会。");
+        tx.send_replace(Snapshot {
+            text: "明天开会。先别发".into(),
+            preview: true,
+        });
         tap.send(lumen_asr::LiveChunk {
             sample_rate: 16000,
             samples: vec![0.25; 4813],
         })
         .unwrap();
         drop(tap);
+        // The server must see the entire tail and EOS without waiting
+        // for the caller to collect the result.
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(3), run.finish())
             .await
             .unwrap()
             .unwrap();
-        server.await.unwrap();
+        assert!(
+            rx.borrow().preview,
+            "a repeated confirmation displaced the pause draft"
+        );
+        if !close_early {
+            let expected = if preview_on_pause {
+                "明天开会。先别发通知"
+            } else {
+                "明天开会。先别发"
+            };
+            assert_eq!(rx.borrow().text, expected);
+        }
         outcome
     }
 
@@ -2179,10 +2310,11 @@ mod two_pass_tests {
 
     #[tokio::test]
     async fn two_pass_final_supersedes_repeated_previews() {
-        assert_eq!(replay(false).await.unwrap().text, "改到后天开会。");
+        assert_eq!(replay(false, false).await.unwrap().text, "改到后天开会。");
+        assert_eq!(replay(false, true).await.unwrap().text, "改到后天开会。");
     }
     #[tokio::test]
     async fn disconnect_never_promotes_a_partial() {
-        assert!(replay(true).await.is_err());
+        assert!(replay(true, false).await.is_err());
     }
 }

@@ -1,10 +1,7 @@
-//! Session-local speculative cleanup for confirmed dictation snapshots.
-//! Only accumulated, confirmed speech goes to the configured corrector.
-//! No screen capture, other applications' text or dictionary is attached.
+//! Session-local cleanup. Only confirmed, matching sentence boundaries can
+//! contribute a prefix. Pause previews are opt-in and checked against the final.
 use crate::config::{AppConfig, VolcDictationMode};
-use crate::corrector_svc::{
-    run_correct_with_intent_and_context, run_identity, CorrectorRunIdentity,
-};
+use crate::corrector_svc::{run_identity, run_with_turn, CorrectorRunIdentity, DictationTurn};
 use lumen_corrector::{CorrectOutcome, CorrectorFallbackReason};
 use lumen_prompts::IntentSpec;
 use std::sync::Arc;
@@ -12,12 +9,301 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const MAX_EARLY_REQUESTS: usize = 8;
-const MAX_EARLY_BYTES: usize = 8192;
+const MAX_ADAPTIVE_REQUESTS: usize = 96;
+const LONG_TURN_BYTES: usize = 512;
+const LONG_TURN_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_TURN_BYTES: usize = 8192;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const FINAL_BUDGET: Duration = Duration::from_millis(1500);
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Snapshot {
+    pub text: String,
+    pub preview: bool,
+}
+
+impl From<&str> for Snapshot {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            preview: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Checked {
+    source: String,
+    answer: CorrectOutcome,
+    // Only the most recent turn is sent as conversation history.
+    turn_start: usize,
+    output_start: usize,
+}
+
+#[derive(Clone, Default)]
+struct Cache {
+    confirmed: Option<Arc<Checked>>,
+    draft: Option<Arc<Checked>>,
+    // Wake finish even when this snapshot was coalesced or rejected.
+    deferred: Option<Arc<str>>,
+}
+
+fn sentence_end(s: &str) -> bool {
+    s.ends_with(['。', '！', '？', '!', '?']) || (s.ends_with('.') && !s.ends_with(".."))
+}
+
+fn repair_cue(text: &str) -> bool {
+    let start: String = text
+        .trim_start()
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_lowercase();
+    [
+        "不对",
+        "不是",
+        "说错",
+        "更正",
+        "改成",
+        "改为",
+        "算了",
+        "等等",
+        "应该是",
+        "我是说",
+        "no,",
+        "no ",
+        "sorry",
+        "actually",
+        "i mean",
+        "make it",
+        "rather",
+        "wait,",
+    ]
+    .iter()
+    .any(|cue| start.starts_with(cue))
+}
+
+fn added_period(source: &str, text: &str) -> bool {
+    !sentence_end(source)
+        && text
+            .strip_prefix(source)
+            .is_some_and(|end| matches!(end, "。" | "."))
+}
+
+// Match only equivalent displays. Never adopt a digit from a preview.
+// Restrict grouping to exact triples, and clocks to a valid 24-hour range.
+fn same_number_format(source: &str, text: &str) -> bool {
+    if source.len().max(text.len()) > 1024 || !source.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let target = text.strip_suffix('。').unwrap_or(text);
+    let source = source.strip_suffix('。').unwrap_or(source);
+    if source == target {
+        return false;
+    }
+    let mut normalized = String::new();
+    let mut rest = source;
+    while let Some(offset) = rest.find(|c: char| c.is_ascii_digit()) {
+        normalized.push_str(&rest[..offset]);
+        rest = &rest[offset..];
+        let size = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (digits, suffix) = rest.split_at(size);
+        normalized.push_str(digits);
+        rest = suffix;
+        if size <= 2 && digits.parse::<u8>().is_ok_and(|hour| hour < 24) {
+            if let Some(after) = rest.strip_prefix("点半") {
+                normalized.push_str(":30");
+                rest = after;
+                continue;
+            }
+        }
+        if size <= 3 && !digits.starts_with('0') {
+            while let Some(next) = rest.strip_prefix(',') {
+                if next.bytes().take_while(u8::is_ascii_digit).count() != 3 {
+                    break;
+                }
+                normalized.push_str(&next[..3]);
+                rest = &next[3..];
+            }
+        }
+    }
+    normalized.push_str(rest);
+    normalized == target
+}
+
+fn display_only(source: &str, revision: &str, text: &str) -> Option<String> {
+    use lumen_corrector::tidy_cjk_latin_spacing;
+    if !same_number_format(source, text) {
+        return None;
+    }
+    let original = tidy_cjk_latin_spacing(source);
+    if revision != original && !added_period(&original, revision) {
+        return None;
+    }
+    Some(tidy_cjk_latin_spacing(text))
+}
+
+// A short recognition replacement is safe to transplant only if the model
+// preserved the complete local phrase and its position is unambiguous.
+fn patch_word(source: &str, revised: &str, text: &str) -> Option<String> {
+    if source.len().max(text.len()) > 1024 || source == text {
+        return None;
+    }
+    let left = source
+        .chars()
+        .zip(text.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let a: Vec<_> = source.chars().collect();
+    let b: Vec<_> = text.chars().collect();
+    let right = a[left..]
+        .iter()
+        .rev()
+        .zip(b[left..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if left < 3 || right < 3 {
+        return None;
+    }
+    let old = &a[left..a.len() - right];
+    let new = &b[left..b.len() - right];
+    let safe = |part: &[char]| {
+        (1..=3).contains(&part.len())
+            && part.iter().all(|c| {
+                ('一'..='鿿').contains(c)
+                    && !"不没无别勿否非零一二三四五六七八九十百千万亿两".contains(*c)
+            })
+    };
+    if !safe(old) || !safe(new) {
+        return None;
+    }
+    let anchor: String = a[left - 3..a.len() - right + 3].iter().collect();
+    let replacement: String = b[left - 3..b.len() - right + 3].iter().collect();
+    if source.matches(&anchor).count() != 1
+        || revised.matches(&anchor).count() != 1
+        || revised.contains(&replacement)
+    {
+        return None;
+    }
+    lumen_corrector::validate_context_integrity(source, text).ok()?;
+    let patched = revised.replacen(&anchor, &replacement, 1);
+    lumen_corrector::validate_context_integrity(text, &patched).ok()?;
+    Some(patched)
+}
+
+impl Cache {
+    fn reusable(&self, text: &str) -> Option<Arc<Checked>> {
+        let entries = [&self.confirmed, &self.draft];
+        for item in entries.into_iter().flatten() {
+            if item.source == text {
+                return Some(Arc::clone(item));
+            }
+        }
+        for item in entries.into_iter().flatten() {
+            if added_period(&item.source, text) && item.answer.result.text.ends_with(['。', '.']) {
+                let mut hit = item.as_ref().clone();
+                hit.source = text.to_owned();
+                return Some(Arc::new(hit));
+            }
+        }
+        // A numeric display change may only touch the last turn. Require
+        // the entire preceding source, including the inter-turn gap, verbatim.
+        let item = self.draft.as_deref()?;
+        let (prefix, source) = item.source.split_at(item.turn_start);
+        let tail = text.strip_prefix(prefix)?;
+        let (kept, revision) = item.answer.result.text.split_at(item.output_start);
+        let patched = display_only(source, revision, tail).or_else(|| {
+            if item.turn_start != 0 {
+                return None;
+            }
+            patch_word(source, revision, tail)
+        })?;
+        let mut hit = item.clone();
+        hit.source = text.to_owned();
+        hit.answer.result.text = format!("{kept}{patched}");
+        Some(Arc::new(hit))
+    }
+
+    fn split<'a>(&self, text: &'a str) -> Option<(&Checked, &'a str)> {
+        let item = self.confirmed.as_deref()?;
+        let tail = text.strip_prefix(&item.source)?;
+        let last = item
+            .source
+            .trim_end_matches(['。', '！', '？', '!', '?', '.']);
+        if !sentence_end(&item.source)
+            || !sentence_end(&item.answer.result.text)
+            || tail.trim().is_empty()
+            || repair_cue(tail)
+            || ["不对", "不是", "改成", "no", "sorry", "i mean"]
+                .iter()
+                .any(|cue| last.ends_with(cue))
+            || (item.source.ends_with('.') && !tail.starts_with(char::is_whitespace))
+        {
+            return None;
+        }
+        Some((item, tail))
+    }
+}
+
+async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
+    let split = cache.split(text);
+    let (turn_start, output_start, turn, previous) = match split {
+        Some((item, tail)) => {
+            let prior = &item.source[item.turn_start..];
+            let edited = &item.answer.result.text[item.output_start..];
+            let history = (prior.len() + edited.len() <= 4096).then_some((prior, edited));
+            let start = text.len() - tail.trim_start().len();
+            (
+                start,
+                item.answer.result.text.len() + start - item.source.len(),
+                tail.trim_start(),
+                history,
+            )
+        }
+        None => (0, 0, text, None),
+    };
+    let mut answer = run_with_turn(
+        config,
+        turn,
+        &[],
+        IntentSpec::Default,
+        None,
+        Some(DictationTurn { previous }),
+    )
+    .await;
+    if answer.result.model_applied {
+        let revised = answer.result.text.trim();
+        let echo = previous
+            .is_some_and(|(_, prior)| revised.starts_with(prior) && !turn.starts_with(prior));
+        let check = if echo {
+            Err(CorrectorFallbackReason::ContextIntegrityRejected)
+        } else {
+            lumen_corrector::validate_context_integrity(turn, revised)
+        };
+        if let Err(reason) = check {
+            answer.result.model_applied = false;
+            answer.result.fallback_reason = Some(reason);
+        } else if let Some((item, _)) = split {
+            let gap = &text[item.source.len()..turn_start];
+            answer.result.text = format!("{}{gap}{revised}", item.answer.result.text);
+            answer.warnings.extend_from_slice(&item.answer.warnings);
+        }
+    }
+    if !answer.result.model_applied {
+        answer.result.text = text.to_owned();
+    }
+    Checked {
+        source: text.to_owned(),
+        answer,
+        turn_start,
+        output_start,
+    }
+}
+
 pub(crate) struct Revision {
-    input: watch::Sender<String>,
-    output: watch::Receiver<Option<(String, CorrectOutcome)>>,
+    input: watch::Sender<Snapshot>,
+    output: watch::Receiver<Cache>,
+    active: watch::Receiver<Option<Snapshot>>,
     task: tokio::task::JoinHandle<()>,
     identity: CorrectorRunIdentity,
     snapshot: Arc<AppConfig>,
@@ -32,7 +318,10 @@ fn enabled(config: &AppConfig, intent: &IntentSpec) -> bool {
     matches!(intent, IntentSpec::Default)
         && config.asr.provider == "volcengine"
         && config.asr.realtime_enabled
-        && config.asr.volc_dictation_mode == VolcDictationMode::Incremental
+        && matches!(
+            config.asr.volc_dictation_mode,
+            VolcDictationMode::Incremental | VolcDictationMode::Adaptive
+        )
         && run_identity(config, IntentSpec::Default).provider != "none"
 }
 
@@ -44,30 +333,94 @@ impl Revision {
         let identity = run_identity(&config, IntentSpec::Default);
         let snapshot = Arc::new(config);
         let config = Arc::clone(&snapshot);
-        let (input, mut changes) = watch::channel(String::new());
-        let (results, output) = watch::channel(None);
+        let (input, mut changes) = watch::channel(Snapshot::default());
+        let (results, output) = watch::channel(Cache::default());
+        let (running, active) = watch::channel(None);
         let task = tokio::spawn(async move {
+            let adaptive = config.asr.volc_dictation_mode == VolcDictationMode::Adaptive;
+            let limit = if adaptive {
+                MAX_ADAPTIVE_REQUESTS
+            } else {
+                MAX_EARLY_REQUESTS
+            };
             let mut requests = 0;
+            let mut last_request = tokio::time::Instant::now();
+            let mut cache = Cache::default();
             while changes.changed().await.is_ok() {
-                // Coalesce nearby corrections. Only the newest snapshot can win.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let text = changes.borrow_and_update().clone();
-                if text.trim().is_empty() || text.len() > MAX_EARLY_BYTES {
+                // Pause detection already coalesces previews. During drain,
+                // start immediately so the request overlaps the final ASR pass.
+                if !changes.borrow().preview {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let input = changes.borrow_and_update().clone();
+                let text = input.text.trim();
+                if text.is_empty() || (input.preview && !adaptive) {
                     continue;
                 }
-                if requests >= MAX_EARLY_REQUESTS {
+                if text.len() > MAX_SNAPSHOT_BYTES {
                     break;
                 }
-                requests += 1;
-                let answer = run_correct_with_intent_and_context(
-                    &config,
-                    &text,
-                    &[],
-                    IntentSpec::Default,
-                    None,
-                )
-                .await;
-                if results.send(Some((text, answer))).is_err() {
+                cache.deferred = None;
+                let checked = if let Some(hit) = cache.reusable(text) {
+                    hit
+                } else {
+                    let turn = cache.split(text).map_or(text, |(_, tail)| tail);
+                    if turn.len() > MAX_TURN_BYTES {
+                        break;
+                    }
+                    // Short pauses are useful at the start. For long sessions,
+                    // aggregate small turns so the request budget lasts.
+                    if adaptive
+                        && requests >= MAX_EARLY_REQUESTS
+                        && turn.len() < LONG_TURN_BYTES
+                        && last_request.elapsed() < LONG_TURN_INTERVAL
+                    {
+                        cache.deferred = Some(Arc::from(text));
+                        if results.send(cache.clone()).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    requests += 1;
+                    last_request = tokio::time::Instant::now();
+                    running.send_replace(Some(input.clone()));
+                    let checked = revise(&config, text, &cache).await;
+                    running.send_replace(None);
+                    Arc::new(checked)
+                };
+                if !checked.answer.result.model_applied {
+                    // One rejected edit must not disable the entire session.
+                    // Stop on transport / account failures or budget exhaustion.
+                    if requests < limit
+                        && checked
+                            .answer
+                            .result
+                            .fallback_reason
+                            .is_some_and(|r| r.refused_output())
+                    {
+                        cache.deferred = Some(Arc::from(text));
+                        if results.send(cache.clone()).is_ok() {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                // A server-finalized pause can still end mid-sentence.
+                // Retain the last safe boundary until the sentence closes.
+                if input.preview
+                    || !sentence_end(text)
+                    || !sentence_end(&checked.answer.result.text)
+                {
+                    cache.draft = Some(checked);
+                } else {
+                    // A delayed server confirmation can still be behind the
+                    // local pause. Keep a compatible, longer draft for final verification.
+                    cache.draft = cache.draft.take().filter(|draft| {
+                        draft.source.len() > text.len() && draft.source.starts_with(text)
+                    });
+                    cache.confirmed = Some(checked);
+                }
+                if results.send(cache.clone()).is_err() || requests >= limit {
                     break;
                 }
             }
@@ -75,40 +428,73 @@ impl Revision {
         Some(Self {
             input,
             output,
+            active,
             task,
             identity,
             snapshot,
         })
     }
-    pub fn sender(&self) -> watch::Sender<String> {
+    pub fn sender(&self) -> watch::Sender<Snapshot> {
         self.input.clone()
     }
 
     pub fn matches(&self, config: &AppConfig, intent: &IntentSpec) -> bool {
         enabled(config, intent)
+            && self.snapshot.asr.volc_dictation_mode == config.asr.volc_dictation_mode
             && self.identity == run_identity(config, IntentSpec::Default)
             && self.snapshot.corrector.active_profile_id == config.corrector.active_profile_id
             && self.snapshot.corrector.base_url == config.corrector.base_url
             && self.snapshot.corrector.effective_api_key() == config.corrector.effective_api_key()
     }
 
-    // A correction, a changed number or a late tail invalidates the previous
-    // hypothesis. Never splice an edited prefix onto an unverified suffix.
     pub async fn finish(mut self, config: &AppConfig, text: &str) -> CorrectOutcome {
-        let pending = *self.input.borrow() == text && !self.task.is_finished();
+        // The latest queued snapshot can match the final even though the
+        // single worker is blocked on a different, obsolete preview. Never
+        // spend the final budget waiting behind that request.
+        let candidate = self
+            .active
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.input.borrow().clone());
+        let source = candidate.text;
+        let pending = !source.is_empty()
+            && !self.task.is_finished()
+            && (source == text
+                || added_period(&source, text)
+                || (candidate.preview && {
+                    let cache = self.output.borrow();
+                    let offset = cache
+                        .split(&source)
+                        .map_or(0, |(item, _)| item.source.len());
+                    text.strip_prefix(&source[..offset])
+                        .is_some_and(|tail| same_number_format(&source[offset..], tail))
+                }));
         let request = async {
             loop {
-                if let Some((source, answer)) = self.output.borrow_and_update().as_ref() {
-                    if source == text {
-                        return answer.clone();
+                let ready = {
+                    let cache = self.output.borrow_and_update();
+                    if let Some(hit) = cache.reusable(text) {
+                        tracing::debug!("reused checked dictation revision");
+                        return hit.answer.clone();
                     }
-                }
-                if !pending || self.output.changed().await.is_err() {
+                    cache.deferred.as_deref() == Some(source.as_str())
+                        || [&cache.confirmed, &cache.draft]
+                            .iter()
+                            .any(|entry| entry.as_ref().is_some_and(|item| item.source == source))
+                };
+                if !pending || ready || self.output.changed().await.is_err() {
                     break;
                 }
             }
             self.task.abort();
-            run_correct_with_intent_and_context(config, text, &[], IntentSpec::Default, None).await
+            let cache = self.output.borrow().clone();
+            let result = revise(config, text, &cache).await;
+            tracing::debug!(
+                prefix_bytes = result.turn_start,
+                final_bytes = text.len(),
+                "dictation correction completed"
+            );
+            result.answer
         };
         let mut answer = match tokio::time::timeout(FINAL_BUDGET, request).await {
             Ok(answer) => answer,
@@ -163,10 +549,18 @@ mod tests {
         assert!(!enabled(&cfg, &IntentSpec::Default));
     }
 
-    async fn mock(answers: Vec<&'static str>) -> (AppConfig, tokio::task::JoinHandle<Vec<String>>) {
+    async fn mock(answers: Vec<&str>) -> (AppConfig, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        mock_on(listener, answers)
+    }
+
+    fn mock_on(
+        listener: tokio::net::TcpListener,
+        answers: Vec<&str>,
+    ) -> (AppConfig, tokio::task::JoinHandle<Vec<String>>) {
         let mut cfg = config();
         cfg.corrector.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let answers: Vec<String> = answers.into_iter().map(str::to_owned).collect();
         let task = tokio::spawn(async move {
             let mut messages = vec![];
             for answer in answers {
@@ -187,8 +581,7 @@ mod tests {
                         if data.len() >= end + 4 + size {
                             let body: serde_json::Value =
                                 serde_json::from_slice(&data[end + 4..]).unwrap();
-                            messages
-                                .push(body["messages"][1]["content"].as_str().unwrap().to_string());
+                            messages.push(body["messages"].to_string());
                             break;
                         }
                     }
@@ -262,6 +655,286 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), sender.closed())
             .await
             .unwrap();
+    }
+
+    async fn submit(worker: &mut Revision, text: &str, preview: bool) {
+        worker.sender().send_replace(Snapshot {
+            text: text.to_owned(),
+            preview,
+        });
+        tokio::time::timeout(Duration::from_secs(3), worker.output.changed())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn three_turns_reuse_only_the_matching_prefix_and_one_previous_turn() {
+        let (cfg, server) = mock(vec!["明天开会。", "请带电脑。", "下午3点见。"]).await;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "明天开会。", false).await;
+        submit(&mut worker, "明天开会。请带电脑。", false).await;
+        let text = "明天开会。请带电脑。下午3点见";
+        let answer = worker.finish(&cfg, text).await;
+        assert_eq!(answer.result.text, "明天开会。请带电脑。下午 3 点见。");
+        let requests = server.await.unwrap();
+        let last: serde_json::Value = serde_json::from_str(&requests[2]).unwrap();
+        assert_eq!(last.as_array().unwrap().len(), 4);
+        assert_eq!(last[1]["content"], "请带电脑。");
+        assert_eq!(last[2]["role"], "assistant");
+        assert_eq!(last[2]["content"], "请带电脑。");
+        assert_eq!(last[3]["content"], "下午 3 点见");
+    }
+
+    #[tokio::test]
+    async fn self_correction_and_rewritten_prefix_get_the_entire_transcript() {
+        for text in ["周二见。不对，周五见。", "周五见。请带电脑。"] {
+            let (cfg, server) = mock(vec!["周二见。", text]).await;
+            let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+            submit(&mut worker, "周二见。", false).await;
+            let result = worker.finish(&cfg, text).await;
+            assert_eq!(result.result.text, text);
+            let requests = server.await.unwrap();
+            let last: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+            assert_eq!(last.as_array().unwrap().len(), 2);
+            assert_eq!(last[1]["content"], text);
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_is_never_the_basis_for_a_partial_splice() {
+        let (mut cfg, server) = mock(vec!["上午9点。", "上午9点半开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "上午9点。", true).await;
+        let answer = worker.finish(&cfg, "上午9点半开会。").await;
+        assert_eq!(answer.result.text, "上午 9 点半开会。");
+        let requests = server.await.unwrap();
+        let last: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+        assert_eq!(last[1]["content"], "上午 9 点半开会。");
+    }
+
+    #[tokio::test]
+    async fn pause_with_only_a_final_period_change_reuses_the_checked_reply() {
+        let (mut cfg, server) = mock(vec!["上午开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "上午开会", true).await;
+        submit(&mut worker, "上午开会。", false).await;
+        let answer = worker.finish(&cfg, "上午开会。").await;
+        assert!(answer.result.model_applied);
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn corrupted_tail_returns_complete_raw_text() {
+        for bad in ["下午5点到。", "明天开会。下午3点到。"] {
+            let (cfg, server) = mock(vec!["明天开会。", bad]).await;
+            let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+            submit(&mut worker, "明天开会。", false).await;
+            let text = "明天开会。下午3点到";
+            let answer = worker.finish(&cfg, text).await;
+            assert_eq!(answer.result.text, text);
+            assert!(!answer.result.model_applied);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn continued_dictation_can_cross_the_old_snapshot_limit() {
+        let sentence = "今天检查设备。".repeat(40);
+        let first = sentence.as_str();
+        let (mut cfg, server) = mock(vec![first; 88]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let mut text = String::new();
+        for _ in 0..87 {
+            text.push_str(first);
+            submit(&mut worker, &text, false).await;
+        }
+        assert!(text.len() > MAX_TURN_BYTES);
+        // A duplicate confirmation is a hit, not an oversized new turn.
+        submit(&mut worker, &text, false).await;
+        assert!(!worker.task.is_finished());
+        text.push_str(first);
+        let answer = worker.finish(&cfg, &text).await;
+        assert_eq!(answer.result.text, text);
+        assert!(answer.result.model_applied);
+        let requests = server.await.unwrap();
+        for req in requests {
+            let messages: serde_json::Value = serde_json::from_str(&req).unwrap();
+            assert_eq!(
+                messages.as_array().unwrap().last().unwrap()["content"],
+                first
+            );
+        }
+    }
+
+    #[test]
+    fn equivalent_displays_keep_the_final_numbers_and_reject_other_edits() {
+        assert_eq!(
+            display_only("余额2,500元", "余额 2,500 元。", "余额2500元。").as_deref(),
+            Some("余额 2500 元。")
+        );
+        assert_eq!(
+            display_only("下午4点半见", "下午 4 点半见。", "下午4:30见。").as_deref(),
+            Some("下午 4:30 见。")
+        );
+        assert!(display_only("下午4点半见", "下午 4 点半见。", "下午4:35见。").is_none());
+        assert!(display_only("下午4点半见", "晚上 4 点半见。", "下午4:30见。").is_none());
+        assert!(!same_number_format("1,23", "123"));
+        assert!(!same_number_format("5,500", "5501"));
+        assert!(!same_number_format("25点半", "25:30"));
+        assert!(!same_number_format("总计5,500元", "总计5500美元"));
+    }
+
+    #[tokio::test]
+    async fn display_change_after_a_long_prefix_reuses_only_the_checked_tail() {
+        let prefix = "已经到站。".repeat(90);
+        let (mut cfg, server) = mock(vec![&prefix, "下午4点半见。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, &prefix, false).await;
+        submit(&mut worker, &format!("{prefix} 下午4点半见"), true).await;
+        let cache = worker.output.borrow().clone();
+        assert!(cache.reusable(&format!("{prefix} 下午4:35见。")).is_none());
+        assert!(cache
+            .reusable(&format!("改了。{prefix} 下午4:30见。"))
+            .is_none());
+        let answer = worker.finish(&cfg, &format!("{prefix} 下午4:30见。")).await;
+        assert!(answer.result.model_applied);
+        assert_eq!(answer.result.text, format!("{prefix} 下午 4:30 见。"));
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_final_does_not_wait_behind_a_stalled_preview() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config();
+        cfg.corrector.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let sender = worker.sender();
+        sender.send_replace(Snapshot {
+            text: "明天下午".into(),
+            preview: true,
+        });
+        let (_stalled, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, server) = mock_on(listener, vec!["明天下午开会。"]);
+        sender.send_replace(Snapshot {
+            text: "明天下午开会".into(),
+            preview: true,
+        });
+        let answer = worker.finish(&cfg, "明天下午开会。").await;
+        assert!(answer.result.model_applied);
+        assert_eq!(answer.result.text, "明天下午开会。");
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_display_change_waits_for_one_checked_request() {
+        let (mut cfg, server) = mock(vec!["下午4点半见。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        worker.sender().send_replace(Snapshot {
+            text: "下午4点半见".into(),
+            preview: true,
+        });
+        let answer = worker.finish(&cfg, "下午4:30见。").await;
+        assert!(answer.result.model_applied);
+        assert_eq!(answer.result.text, "下午 4:30 见。");
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn patch_only_one_short_unambiguous_preserved_phrase() {
+        assert_eq!(
+            patch_word(
+                "请检查数据酷连接状态",
+                "请检查数据酷连接状态。",
+                "请检查数据库连接状态"
+            )
+            .as_deref(),
+            Some("请检查数据库连接状态。")
+        );
+        for (first, last) in [
+            ("请检查周三预定会议", "请检查周五预定会议"),
+            ("明天上午9点请来", "明天上午8点请来"),
+            ("发版之前不要清理文件", "发版之前需要清理文件"),
+            ("请检查数据酷连接状态", "请检查数据库连接"),
+            ("请检查数据酷连接状态", "请检查数据库连接状态并重试"),
+            (
+                "请检查数据酷连接状态请检查数据酷连接状态",
+                "请检查数据库连接状态请检查数据酷连接状态",
+            ),
+        ] {
+            assert!(patch_word(first, first, last).is_none());
+        }
+        assert!(patch_word(
+            "请检查数据酷连接状态",
+            "请查看连接状态。",
+            "请检查数据库连接状态"
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn incomplete_confirmation_does_not_replace_a_safe_boundary() {
+        let (cfg, server) =
+            mock(vec!["准备完毕。", "请检查设备。", "请检查设备，然后出发。"]).await;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "准备完毕。", false).await;
+        submit(&mut worker, "准备完毕。请检查设备", false).await;
+        let answer = worker.finish(&cfg, "准备完毕。请检查设备 然后出发。").await;
+        assert_eq!(answer.result.text, "准备完毕。请检查设备，然后出发。");
+        let requests = server.await.unwrap();
+        let last: serde_json::Value = serde_json::from_str(&requests[2]).unwrap();
+        assert_eq!(last[3]["content"], "请检查设备 然后出发。");
+    }
+
+    #[tokio::test]
+    async fn long_session_coalesces_short_turns_but_never_defers_finish() {
+        let mut answers = vec!["准备好了。"; MAX_EARLY_REQUESTS];
+        answers.push("开始。结束。");
+        let (mut cfg, server) = mock(answers).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let mut text = String::new();
+        for _ in 0..MAX_EARLY_REQUESTS {
+            text.push_str("准备好了。");
+            submit(&mut worker, &text, false).await;
+        }
+        text.push_str("开始。");
+        submit(&mut worker, &text, false).await;
+        text.push_str("结束。");
+        submit(&mut worker, &text, false).await;
+        assert_eq!(
+            worker.output.borrow().deferred.as_deref(),
+            Some(text.as_str())
+        );
+        let answer = worker.finish(&cfg, &text).await;
+        assert!(answer.result.model_applied);
+        assert_eq!(answer.result.text, text);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), MAX_EARLY_REQUESTS + 1);
+        let last: serde_json::Value = serde_json::from_str(requests.last().unwrap()).unwrap();
+        assert_eq!(last[3]["content"], "开始。结束。");
+    }
+
+    #[tokio::test]
+    async fn rejected_preview_does_not_poison_the_next_turn() {
+        let (mut cfg, server) = mock(vec!["上午8点。", "明天开会。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "上午9点", true).await;
+        assert!(worker.output.borrow().draft.is_none());
+        submit(&mut worker, "明天开会", true).await;
+        let answer = worker.finish(&cfg, "明天开会。").await;
+        assert_eq!(answer.result.text, "明天开会。");
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     #[tokio::test]

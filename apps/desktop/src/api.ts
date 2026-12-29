@@ -1,4 +1,4 @@
-export type VolcDictationMode = "legacy" | "two_pass" | "incremental";
+export type VolcDictationMode = "legacy" | "two_pass" | "incremental" | "adaptive";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AsrStatus,

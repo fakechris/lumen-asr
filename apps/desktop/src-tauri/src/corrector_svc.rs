@@ -151,6 +151,17 @@ pub fn effective_base_url(cfg: &CorrectorConfig) -> Result<String, String> {
 
 /// Build a boxed corrector from settings. `None` provider uses NullCorrector.
 pub fn build_corrector(cfg: &CorrectorConfig) -> Result<Box<dyn Corrector + Send + Sync>, String> {
+    build_with_turn(cfg, None)
+}
+
+pub(crate) struct DictationTurn<'a> {
+    pub previous: Option<(&'a str, &'a str)>,
+}
+
+fn build_with_turn(
+    cfg: &CorrectorConfig,
+    turn: Option<DictationTurn<'_>>,
+) -> Result<Box<dyn Corrector + Send + Sync>, String> {
     if !cfg.enabled || cfg.provider == "none" {
         return Ok(Box::new(NullCorrector));
     }
@@ -174,9 +185,12 @@ pub fn build_corrector(cfg: &CorrectorConfig) -> Result<Box<dyn Corrector + Send
         timeout: Duration::from_secs(cfg.timeout_secs.max(5)),
     };
 
-    OpenAiCompatCorrector::new(oc)
-        .map(|c| Box::new(c) as Box<dyn Corrector + Send + Sync>)
-        .map_err(|e| e.to_string())
+    match turn {
+        Some(turn) => OpenAiCompatCorrector::for_dictation(oc, turn.previous),
+        None => OpenAiCompatCorrector::new(oc),
+    }
+    .map(|c| Box::new(c) as Box<dyn Corrector + Send + Sync>)
+    .map_err(|e| e.to_string())
 }
 
 /// The model asked for: the one in the settings, or the provider's own when
@@ -218,6 +232,17 @@ pub async fn run_correct_with_intent_and_context(
     intent: IntentSpec,
     context_json: Option<&str>,
 ) -> CorrectOutcome {
+    run_with_turn(app, text, entries, intent, context_json, None).await
+}
+
+pub(crate) async fn run_with_turn(
+    app: &AppConfig,
+    text: &str,
+    entries: &[DictionaryEntry],
+    intent: IntentSpec,
+    context_json: Option<&str>,
+    turn: Option<DictationTurn<'_>>,
+) -> CorrectOutcome {
     let dict = dictionary_context(entries, text);
     let input: PromptBuildInput = app.corrector_prompt_input(intent.clone());
     let level = effective_cleanup(&input);
@@ -238,7 +263,7 @@ pub async fn run_correct_with_intent_and_context(
         IntegrityPolicy::cleanup(level)
     };
     let temperature = level.temperature();
-    match build_corrector(&app.corrector) {
+    match build_with_turn(&app.corrector, turn) {
         Ok(c) => {
             correct_with_policy(
                 c.as_ref(),

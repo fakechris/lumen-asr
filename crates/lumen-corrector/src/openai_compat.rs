@@ -136,6 +136,8 @@ impl OpenAiCompatConfig {
 pub struct OpenAiCompatCorrector {
     client: Client,
     config: OpenAiCompatConfig,
+    previous: Option<(String, String)>,
+    realtime: bool,
 }
 
 impl OpenAiCompatCorrector {
@@ -144,7 +146,35 @@ impl OpenAiCompatCorrector {
             .timeout(config.timeout)
             .build()
             .map_err(|e| CorrectorError::Http(e.to_string()))?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            previous: None,
+            realtime: false,
+        })
+    }
+
+    /// Share the transport across dictation turns. Auth, input, history and
+    /// timeouts belong to the individual request, never to the pooled client.
+    pub fn for_dictation(
+        config: OpenAiCompatConfig,
+        previous: Option<(&str, &str)>,
+    ) -> Result<Self, CorrectorError> {
+        static POOL: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+        let client = if let Some(client) = POOL.get() {
+            client.clone()
+        } else {
+            let client = Client::builder()
+                .build()
+                .map_err(|e| CorrectorError::Http(e.to_string()))?;
+            POOL.get_or_init(|| client).clone()
+        };
+        Ok(Self {
+            client,
+            config,
+            previous: previous.map(|(raw, output)| (raw.to_owned(), output.to_owned())),
+            realtime: true,
+        })
     }
 
     /// POST one chat-completions payload; timeouts stay `Timeout` and
@@ -154,7 +184,11 @@ impl OpenAiCompatCorrector {
         url: &str,
         payload: serde_json::Value,
     ) -> Result<reqwest::Response, CorrectorError> {
-        let mut builder = self.client.post(url).json(&payload);
+        let mut builder = self
+            .client
+            .post(url)
+            .timeout(self.config.timeout)
+            .json(&payload);
         if !self.config.api_key.is_empty() {
             builder = builder.bearer_auth(&self.config.api_key);
         }
@@ -219,13 +253,13 @@ impl Corrector for OpenAiCompatCorrector {
         let max_tokens = req
             .max_tokens
             .unwrap_or_else(|| output_token_budget(&req.text));
-        let mut body = json!({
-            "model": self.config.model,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user }
-            ]
-        });
+        let mut messages = vec![json!({ "role": "system", "content": system })];
+        if let Some((source, revision)) = &self.previous {
+            messages.push(json!({ "role": "user", "content": source }));
+            messages.push(json!({ "role": "assistant", "content": revision }));
+        }
+        messages.push(json!({ "role": "user", "content": user }));
+        let mut body = json!({ "model": self.config.model, "messages": messages });
         // GPT-5+, GPT-6, and the o-series reject `max_tokens` and any
         // temperature other than the default. Older compatible APIs still
         // require `max_tokens` plus an explicit temperature.
@@ -236,7 +270,11 @@ impl Corrector for OpenAiCompatCorrector {
             body["max_tokens"] = json!(max_tokens);
         }
 
-        let suppression = inject_no_thinking_params(&self.config, &mut body, max_tokens);
+        let mut suppression = inject_no_thinking_params(&self.config, &mut body, max_tokens);
+        if self.realtime && self.config.model == "gpt-6-luna" {
+            body["reasoning_effort"] = json!("none");
+            suppression.push("reasoning_effort");
+        }
         // Pre-injection copy: the retry body when a provider rejects the
         // suppression params.
         let plain_body = if suppression.is_empty() {
@@ -689,12 +727,27 @@ Hello world."#;
 
         assert_eq!(result.text, "Let's test it.");
         assert_eq!(body["model"], "gpt-6-luna");
+        assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
         assert_eq!(
             body["max_completion_tokens"],
             output_token_budget("测试一下")
         );
+    }
+
+    #[tokio::test]
+    async fn realtime_luna_carries_only_the_supplied_turn_and_skips_reasoning() {
+        let (base, server) =
+            serve_once(r#"{"choices":[{"message":{"content":"Next."},"finish_reason":"stop"}]}"#);
+        let cfg = corrector_with(base, "gpt-6-luna").config;
+        let model = OpenAiCompatCorrector::for_dictation(cfg, Some(("first", "First."))).unwrap();
+        model.correct(request("Next.", None)).await.unwrap();
+        let body = request_json(&server.join().unwrap());
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["messages"][1]["content"], "first");
+        assert_eq!(body["messages"][2]["content"], "First.");
+        assert_eq!(body["messages"][3]["content"], "Next.");
     }
 
     #[tokio::test]

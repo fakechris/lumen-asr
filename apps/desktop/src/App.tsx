@@ -4198,13 +4198,18 @@ function SettingsPanel({
                     <option value="legacy">豆包 1.0 · 实时识别</option>
                     <option value="two_pass">豆包 2.0 · 二遍识别</option>
                     <option value="incremental">豆包 2.0 · 二遍识别 + 增量 AI 修正</option>
+                    <option value="adaptive">豆包 2.0 · 停顿预修正 + 长段分轮</option>
                   </select>
                 </div>
                 <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
                   {volcMode === "legacy" ? "普通听写直接使用识别结果。" :
                     "需开通豆包流式识别 2.0（按时长计费）。说话时显示预览，停顿后重新识别分句。"}
                   {volcMode === "incremental" &&
-                    " 普通听写会在录音期间将已确认的累计文本发送给当前 AI 修正模型，可能产生多次费用。取消无法撤回已发送的文本。未启用模型或修正超时时保留识别原文。"}
+                    " 普通听写只提前发送已确认的分句，最多提前修正 8 次。"}
+                  {volcMode === "adaptive" &&
+                    " 普通听写在停顿或松键等待终稿时也会发送尚未确认的临时预览，长段按完整句子分轮修正，最多提前修正 96 次。"}
+                  {(volcMode === "adaptive" || volcMode === "incremental") &&
+                    " 录音期间会向当前 AI 修正模型发送语音转写文本和上一轮修正结果，可能多次计费。取消无法撤回已发送的内容。未启用模型或修正超时时保留识别原文。"}
                   {" 实时连接失败时尝试批式识别。此设置不影响会议录制。"}
                 </p>
               </>

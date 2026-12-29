@@ -26,6 +26,36 @@ pub(crate) enum Landing {
     Unknown,
 }
 
+/// Only an exact replacement and the expected collapsed caret let us
+/// restore the clipboard early. AX offsets count UTF-16 code units.
+fn exact_insert(before: &FieldState, after: &FieldState, text: &str) -> bool {
+    let (Some(old), Some(new), Some((start, len))) =
+        (&before.value, &after.value, before.selection)
+    else {
+        return false;
+    };
+    if old == new || text.is_empty() || start < 0 || len < 0 {
+        return false;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let old_len = old.encode_utf16().count() as i64;
+    let new_len = new.encode_utf16().count() as i64;
+    if end > old_len
+        || before.characters.is_some_and(|n| n != old_len)
+        || after.characters.is_some_and(|n| n != new_len)
+        || after.selection != Some((start + text.encode_utf16().count() as i64, 0))
+    {
+        return false;
+    }
+    old.encode_utf16()
+        .take(start as usize)
+        .chain(text.encode_utf16())
+        .chain(old.encode_utf16().skip(end as usize))
+        .eq(new.encode_utf16())
+}
+
 /// Compare the focused field before and after a paste of non-empty text.
 ///
 /// A non-empty paste always changes the contents or, when it replaces an
@@ -84,7 +114,7 @@ pub(crate) use ax::FocusedField;
 
 #[cfg(target_os = "macos")]
 mod ax {
-    use super::{landing_decision, FieldState, Landing};
+    use super::{exact_insert, landing_decision, FieldState, Landing};
     use core_foundation::base::{CFRange, CFType, CFTypeRef, TCFType};
     use core_foundation::number::CFNumber;
     use core_foundation::string::{CFString, CFStringRef};
@@ -160,6 +190,13 @@ mod ax {
                 _ => return Landing::Unknown,
             }
             landing_decision(&self.before, &read_state(self.element.as_CFTypeRef()))
+        }
+
+        pub(crate) fn confirmed_insert(&self, text: &str) -> bool {
+            self.before.value.is_some()
+                && self.before.selection.is_some()
+                && focused_element().is_some_and(|now| now == self.element)
+                && exact_insert(&self.before, &read_state(self.element.as_CFTypeRef()), text)
         }
 
         /// Process owning the field, for posting the retry straight to it.
@@ -255,6 +292,54 @@ mod tests {
             characters,
             selection: caret,
         }
+    }
+
+    #[test]
+    fn early_restore_requires_exact_utf16_replacement_and_caret() {
+        let before = field(Some("😀甲乙"), Some(4), Some((2, 1)));
+        let after = field(Some("😀好🚀乙"), Some(6), Some((5, 0)));
+        assert!(exact_insert(&before, &after, "好🚀"));
+        assert!(exact_insert(
+            &field(Some("😀乙"), None, Some((2, 0))),
+            &after,
+            "好🚀"
+        ));
+        for selection in [None, Some((4, 0)), Some((5, 1))] {
+            assert!(!exact_insert(
+                &before,
+                &FieldState {
+                    selection,
+                    ..after.clone()
+                },
+                "好🚀"
+            ));
+        }
+        for selection in [None, Some((-1, 0)), Some((1, 2)), Some((2, i64::MAX))] {
+            assert!(!exact_insert(
+                &FieldState {
+                    selection,
+                    ..before.clone()
+                },
+                &after,
+                "好🚀"
+            ));
+        }
+        assert!(!exact_insert(&before, &after, "啊🚀"));
+        assert!(!exact_insert(
+            &before,
+            &field(Some("😀甲乙"), None, Some((3, 0))),
+            "甲"
+        ));
+        assert!(!exact_insert(
+            &before,
+            &field(None, Some(6), Some((5, 0))),
+            "好🚀"
+        ));
+        assert!(!exact_insert(
+            &before,
+            &field(Some("😀好🚀丙"), None, Some((5, 0))),
+            "好🚀"
+        ));
     }
 
     #[test]

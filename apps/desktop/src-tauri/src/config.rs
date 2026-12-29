@@ -297,6 +297,7 @@ pub enum VolcDictationMode {
     Legacy,
     TwoPass,
     Incremental,
+    Adaptive,
 }
 
 /// ASR provider selection across local and cloud transcription engines.
