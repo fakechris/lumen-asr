@@ -290,6 +290,10 @@ impl Cache {
         let item = self.draft.as_deref()?;
         let (prefix, source) = item.source.split_at(item.turn_start);
         let tail = text.strip_prefix(prefix)?;
+        // A newly recognized retraction can change the preceding sentence.
+        if item.turn_start != 0 && repair_cue(tail) {
+            return None;
+        }
         let (kept, revision) = item.answer.result.text.split_at(item.output_start);
         let patched = display_only(source, revision, tail).or_else(|| {
             // The final ASR and the model may independently add the same
@@ -664,6 +668,9 @@ impl Revision {
                         .split(&source)
                         .map_or(0, |(item, _)| item.source.len());
                     text.strip_prefix(&source[..offset]).is_some_and(|tail| {
+                        if offset != 0 && repair_cue(tail) {
+                            return false;
+                        }
                         let preview = &source[offset..];
                         // This only decides whether to wait. Recheck the
                         // actual model output in reusable before adopting.
@@ -1097,6 +1104,20 @@ mod tests {
         let answer = worker.finish(&cfg, &format!("{prefix} 下午4:30见。")).await;
         assert!(answer.result.model_applied);
         assert_eq!(answer.result.text, format!("{prefix} 下午 4:30 见。"));
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn final_retraction_invalidates_the_checked_prefix() {
+        let (mut cfg, server) = mock(vec!["下周开会。", "取消刚材的会议安排。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "下周开会。", false).await;
+        submit(&mut worker, "下周开会。 取消刚材的会议安排", true).await;
+        let cache = worker.output.borrow().clone();
+        let text = "下周开会。 取消刚才的会议安排。";
+        assert!(cache.split(text).is_none());
+        assert!(cache.reusable(text).is_none());
         assert_eq!(server.await.unwrap().len(), 2);
     }
 
