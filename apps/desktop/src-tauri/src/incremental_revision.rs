@@ -285,17 +285,25 @@ impl Cache {
                 return Some(Arc::new(hit));
             }
         }
-        // A numeric display change may only touch the last turn. Require
+        // A display or local word change may only touch the last turn. Require
         // the entire preceding source, including the inter-turn gap, verbatim.
         let item = self.draft.as_deref()?;
         let (prefix, source) = item.source.split_at(item.turn_start);
         let tail = text.strip_prefix(prefix)?;
+        // A newly recognized retraction can change the preceding sentence.
+        if item.turn_start != 0 && repair_cue(tail) {
+            return None;
+        }
         let (kept, revision) = item.answer.result.text.split_at(item.output_start);
         let patched = display_only(source, revision, tail).or_else(|| {
-            if item.turn_start != 0 {
-                return None;
-            }
-            patch_word(source, revision, tail)
+            // The final ASR and the model may independently add the same
+            // ending. Compare the phrase without that extra punctuation.
+            let phrase = if !sentence_end(source) && revision.ends_with('。') {
+                tail.strip_suffix('。').unwrap_or(tail)
+            } else {
+                tail
+            };
+            patch_word(source, revision, phrase)
         })?;
         let mut hit = item.clone();
         hit.source = text.to_owned();
@@ -659,8 +667,21 @@ impl Revision {
                     let offset = cache
                         .split(&source)
                         .map_or(0, |(item, _)| item.source.len());
-                    text.strip_prefix(&source[..offset])
-                        .is_some_and(|tail| same_number_format(&source[offset..], tail))
+                    text.strip_prefix(&source[..offset]).is_some_and(|tail| {
+                        if offset != 0 && repair_cue(tail) {
+                            return false;
+                        }
+                        let preview = &source[offset..];
+                        // This only decides whether to wait. Recheck the
+                        // actual model output in reusable before adopting.
+                        let phrase = if sentence_end(preview) {
+                            tail
+                        } else {
+                            tail.strip_suffix('。').unwrap_or(tail)
+                        };
+                        same_number_format(preview, tail)
+                            || (adaptive && patch_word(preview, preview, phrase).is_some())
+                    })
                 }));
         let request = async {
             loop {
@@ -1087,6 +1108,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_retraction_invalidates_the_checked_prefix() {
+        let (mut cfg, server) = mock(vec!["下周开会。", "取消刚材的会议安排。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "下周开会。", false).await;
+        submit(&mut worker, "下周开会。 取消刚材的会议安排", true).await;
+        let cache = worker.output.borrow().clone();
+        let text = "下周开会。 取消刚才的会议安排。";
+        assert!(cache.split(text).is_none());
+        assert!(cache.reusable(text).is_none());
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn verified_last_phrase_can_change_after_an_exact_long_prefix() {
+        let prefix = "小组已到站。".repeat(80);
+        let (mut cfg, server) = mock(vec![&prefix, "请检查数据酷连接状态。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let raw = format!("嗯，{prefix}");
+        submit(&mut worker, &raw, false).await;
+        submit(
+            &mut worker,
+            &format!("{raw}  嗯，请检查数据酷连接状态"),
+            true,
+        )
+        .await;
+        let cache = worker.output.borrow().clone();
+        for changed in [
+            format!("{raw} 嗯，请检查数据库连接状态。"),
+            format!("{prefix}  嗯，请检查数据库连接状态。"),
+            format!("{raw}  嗯，请检查数据不连接状态。"),
+            format!("{raw}  嗯，请检查数据库连接状态并重试。"),
+        ] {
+            assert!(cache.reusable(&changed).is_none());
+        }
+        let answer = worker
+            .finish_after(
+                &cfg,
+                &format!("{raw}  嗯，请检查数据库连接状态。"),
+                FINAL_BUDGET,
+            )
+            .await;
+        assert!(answer.result.model_applied);
+        assert_eq!(
+            answer.result.text,
+            format!("{prefix}  请检查数据库连接状态。")
+        );
+        assert_eq!(answer.result.fallback_reason, None);
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn queued_final_does_not_wait_behind_a_stalled_preview() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = config();
@@ -1114,6 +1188,27 @@ mod tests {
         let answer = worker.finish(&cfg, "明天下午开会。").await;
         assert!(answer.result.model_applied);
         assert_eq!(answer.result.text, "明天下午开会。");
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_phrase_change_waits_for_the_matching_turn_only() {
+        let (mut cfg, server) = mock(vec!["请检查数据酷连接状态。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        worker.sender().send_replace(Snapshot {
+            text: "嗯，请检查数据酷连接状态".into(),
+            preview: true,
+            released: true,
+            confirmed_bytes: 0,
+        });
+        tokio::time::timeout(Duration::from_secs(3), worker.active.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = worker.finish(&cfg, "嗯，请检查数据库连接状态。").await;
+        assert_eq!(answer.result.text, "请检查数据库连接状态。");
+        assert_eq!(answer.result.fallback_reason, None);
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
