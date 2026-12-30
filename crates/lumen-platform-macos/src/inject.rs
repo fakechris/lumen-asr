@@ -109,7 +109,15 @@ impl TextInjectorBackend for MacTextInjectorBackend {
 
 impl crate::SelectionTarget {
     pub fn replace(self, text: &str) -> Result<lumen_inject::PasteReceipt, InjectError> {
-        paste_with_restore_sync(text, true, Some(self.pid), Some(&self))
+        self.replace_with_policy(text, true)
+    }
+
+    pub fn replace_with_policy(
+        self,
+        text: &str,
+        preserve: bool,
+    ) -> Result<lumen_inject::PasteReceipt, InjectError> {
+        paste_with_restore_sync(text, preserve, Some(self.pid), Some(&self))
     }
 }
 
@@ -196,6 +204,11 @@ fn paste_with_restore_sync(
             receipt.confirmed = confirmed;
             let clipboard_ours = clipboard_change_count() == our_change;
             if landing == Landing::NotLanded && !clipboard_ours {
+                // The replacement was dispatched. Do not claim it was blocked,
+                // retry the paste or restore over a newer clipboard.
+                if selection.is_some() {
+                    return Ok(lumen_inject::PasteReceipt::default());
+                }
                 return Err(InjectError::ClipboardChanged);
             }
             match next_paste_step(landing, clipboard_ours, retried) {

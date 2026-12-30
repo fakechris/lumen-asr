@@ -529,6 +529,8 @@ pub fn validate_context_integrity(
 ) -> Result<(), CorrectorFallbackReason> {
     const MAX_CONTENT_CHARS: usize = 4_096;
 
+    let comparison = spoken_comparison(input, output);
+    let input = comparison.as_deref().unwrap_or(input);
     validate_dictation_facts(input, output)?;
     if !preserves_protected_tokens(input, output) {
         return Err(CorrectorFallbackReason::ContextProtectedTokenMismatch);
@@ -698,7 +700,11 @@ fn validate_general_integrity(
     }
 
     reject_quoted_payload(input, output_trimmed)?;
-    validate_dictation_facts(input_trimmed, output_trimmed)?;
+    let comparison = spoken_comparison(input_trimmed, output_trimmed);
+    validate_dictation_facts(
+        comparison.as_deref().unwrap_or(input_trimmed),
+        output_trimmed,
+    )?;
     Ok(Vec::new())
 }
 
@@ -718,26 +724,81 @@ fn semantic_chars(text: &str) -> Vec<char> {
         .collect()
 }
 
+// Compare a narrowly bounded spoken repair only when the remaining
+// words match in full. Never discard an arbitrary clause around a cue.
+fn spoken_comparison(input: &str, output: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:周|星期)[一二三四五六日天][，, ]+不对[，, ]+((?:周|星期)[一二三四五六日天])",
+        )
+        .unwrap()
+    });
+    static TENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([二三四五六七八九]?)十([一二三四五六七八九]?)([元岁月日号点时分秒天度万亿])")
+            .unwrap()
+    });
+    if !input.contains("不对") && !input.contains("不要不要") && !input.contains('十') {
+        return None;
+    }
+    let candidate = WEEKDAY.replace_all(input, "$1").replace("不要不要", "不要");
+    let candidate = TENS.replace_all(&candidate, |m: &regex::Captures<'_>| {
+        let start = m.get(0).unwrap().start();
+        if candidate[..start].ends_with(|c: char| {
+            c.is_ascii_digit() || spoken_digit(c).is_some() || "十百千万亿".contains(c)
+        }) {
+            return m[0].to_owned();
+        }
+        let tens = m[1].chars().next().and_then(spoken_digit).unwrap_or('1');
+        let ones = m[2].chars().next().and_then(spoken_digit).unwrap_or('0');
+        format!("{tens}{ones}{}", &m[3])
+    });
+    (candidate != input && semantic_chars(&candidate) == semantic_chars(output))
+        .then(|| candidate.into_owned())
+}
+
 // A multiset alone cannot distinguish "from 15 to 50" from the reverse.
 // Compare ordered quantities with their signs, scale and adjacent units.
 // Ignore spacing, digit grouping and ordinary Chinese grammatical numerals.
-fn quantities(text: &str) -> Vec<String> {
-    let chars: Vec<_> = text
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| match c {
-            '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
-            '％' => '%',
-            '−' => '-',
-            _ => c,
+fn quantities(text: &str) -> Vec<(usize, String)> {
+    fn ends_in_unit_letter(digits: &str) -> bool {
+        let suffix = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        let mut chars = suffix.chars();
+        chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+            && !chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+    }
+
+    let (positions, chars): (Vec<_>, Vec<_>) = text
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .map(|(offset, c)| {
+            (
+                offset,
+                match c {
+                    '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
+                    '％' => '%',
+                    '−' => '-',
+                    _ => c,
+                },
+            )
         })
-        .collect();
+        .unzip();
     let mut values = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let start = i;
         let mut value = String::new();
         while let Some(&c) = chars.get(i) {
+            if i > start
+                && c.is_ascii_digit()
+                && chars[i - 1].is_ascii_digit()
+                && text[..positions[i]].ends_with(char::is_whitespace)
+                // A spaced numeric identifier can end in a single letter.
+                && !ends_in_unit_letter(&text[positions[i]..])
+            {
+                break;
+            }
             if c.is_ascii_digit() || "十百千万亿".contains(c) {
                 value.push(c);
             } else if let Some(digit) = spoken_digit(c) {
@@ -781,51 +842,96 @@ fn quantities(text: &str) -> Vec<String> {
         if let Some(unit) = unit {
             value.push(*unit);
         }
-        values.push(value);
+        values.push((positions[start], value));
     }
     values
 }
 
 fn validate_dictation_facts(input: &str, output: &str) -> Result<(), CorrectorFallbackReason> {
-    let time_and_sign = |text: &str| {
-        let mut events = Vec::new();
-        for token in ["上午", "下午", "凌晨", "中午", "晚上", "零下", "零上"] {
-            events.extend(text.match_indices(token).map(|(offset, _)| (offset, token)));
-        }
-        events.sort_unstable();
-        events
-            .into_iter()
-            .map(|(_, token)| token)
-            .collect::<Vec<_>>()
-    };
-    if quantities(input) != quantities(output) || time_and_sign(input) != time_and_sign(output) {
+    let (source, source_negatives) = ordered_facts(input);
+    // Only treat spaced hyphens as bullets in a multi-line output list.
+    // Never strip a sign from the dictated source or a standalone value.
+    let list = (output.contains('\n')
+        && output
+            .lines()
+            .all(|line| line.trim_start().starts_with("- "))
+        && output.lines().count() > 1)
+        .then(|| {
+            output
+                .lines()
+                .map(|line| &line.trim_start()[2..])
+                .collect::<Vec<_>>()
+                .join("、")
+        });
+    let (edited, edited_negatives) = ordered_facts(list.as_deref().unwrap_or(output));
+    if source != edited {
         return Err(CorrectorFallbackReason::ContextProtectedTokenMismatch);
     }
-    let polarity = |s: &str| {
-        let lower = s.to_lowercase();
-        let mut count = lower.matches(['不', '没', '勿']).count();
-        count += lower
-            .match_indices('别')
-            .filter(|(i, _)| {
-                !lower[..*i].ends_with([
-                    '特', '区', '分', '识', '个', '级', '告', '离', '差', '类', '性',
-                ])
-            })
-            .count();
-        for word in [
-            "never", "not", "cannot", "don't", "can't", "won't", "isn't", "didn't",
-        ] {
-            count += safety_marker_matches(&lower, word).len();
-        }
-        count
-    };
-    let negatives = polarity(input);
-    if negatives != polarity(output)
-        || (negatives > 0 && semantic_safety_markers(input) != semantic_safety_markers(output))
+    if source_negatives != edited_negatives
+        || (!source_negatives.is_empty()
+            && semantic_safety_markers(input) != semantic_safety_markers(output))
     {
         return Err(CorrectorFallbackReason::ContextSafetyMarkerMismatch);
     }
     Ok(())
+}
+
+// Keep the relative position of each negation among the facts. Byte positions
+// themselves may change with punctuation, spacing and numeral formatting.
+fn ordered_facts(text: &str) -> (Vec<String>, Vec<usize>) {
+    let lower = text.to_lowercase();
+    let mut facts = quantities(&lower);
+    for token in [
+        "今天", "明天", "昨天", "后天", "前天", "上午", "下午", "凌晨", "中午", "晚上", "零下",
+        "零上",
+    ] {
+        facts.extend(
+            lower
+                .match_indices(token)
+                .map(|(offset, _)| (offset, token.to_owned())),
+        );
+    }
+    facts.sort_unstable_by_key(|(offset, _)| *offset);
+    let offsets = negation_spans(&lower);
+    if offsets.is_empty() {
+        // Repeating a relative day alone does not change the date.
+        facts.dedup_by(|(_, a), (_, b)| {
+            a == b && matches!(a.as_str(), "今天" | "明天" | "昨天" | "后天" | "前天")
+        });
+    }
+    let mut slots = offsets
+        .into_iter()
+        .map(|(i, _)| facts.partition_point(|(offset, _)| *offset < i))
+        .collect::<Vec<_>>();
+    slots.sort_unstable();
+    (facts.into_iter().map(|(_, value)| value).collect(), slots)
+}
+
+fn negation_spans(lower: &str) -> Vec<(usize, usize)> {
+    let mut spans = lower
+        .match_indices(['不', '没', '勿', '别'])
+        .filter(|(i, c)| {
+            *c != "别"
+                || !lower[..*i].ends_with([
+                    '特', '区', '分', '识', '个', '级', '告', '离', '差', '类', '性',
+                ])
+        })
+        .map(|(i, c)| {
+            // Include the action word inside a prohibition.
+            let marker = if lower[i..].starts_with("不允许") {
+                "不允许"
+            } else {
+                c
+            };
+            (i, i + marker.len())
+        })
+        .collect::<Vec<_>>();
+    for word in [
+        "never", "not", "cannot", "don't", "can't", "won't", "isn't", "didn't",
+    ] {
+        spans.extend(safety_marker_matches(lower, word));
+    }
+    spans
 }
 
 /// Context may correct spelling, but it must not introduce, remove or reverse
@@ -875,45 +981,30 @@ fn semantic_safety_markers(text: &str) -> Vec<&'static str> {
         ("direction:increase", &["增加", "increase"]),
         ("direction:decrease", &["减少", "decrease"]),
     ];
-    const POLARITY_GROUPS: &[(&str, &[&str])] = &[(
-        "polarity:negative",
-        &[
-            "不要",
-            "先别",
-            "切勿",
-            "never",
-            "不能",
-            "不允许",
-            "do not",
-            "don't",
-            "cannot",
-            "can't",
-            "must not",
-        ],
-    )];
-
     let lowercase = text.to_lowercase();
     let mut events = Vec::new();
-    for (group, markers) in ACTION_GROUPS.iter().chain(POLARITY_GROUPS) {
+    for (group, markers) in ACTION_GROUPS {
         for marker in *markers {
             for (start, end) in safety_marker_matches(&lowercase, marker) {
                 events.push((start, end, *group));
             }
         }
     }
-    // A longer polarity marker owns any action word fully contained inside it:
-    // “不允许” is a negation phrase, not a separate “允许” action.
-    let polarity_ranges = events
-        .iter()
-        .filter(|(_, _, group)| group.starts_with("polarity:"))
-        .map(|(start, end, _)| (*start, *end))
-        .collect::<Vec<_>>();
-    events.retain(|(start, end, group)| {
-        !group.starts_with("action:")
-            || !polarity_ranges
-                .iter()
-                .any(|(outer_start, outer_end)| outer_start <= start && end <= outer_end)
-    });
+    let negatives = negation_spans(&lowercase);
+    if !negatives.is_empty() {
+        // “不允许” is a negation phrase, not a separate “允许” action.
+        events.retain(|(start, end, group)| {
+            !group.starts_with("action:")
+                || !negatives
+                    .iter()
+                    .any(|(left, right)| left <= start && end <= right)
+        });
+        events.extend(
+            negatives
+                .into_iter()
+                .map(|(start, end)| (start, end, "polarity:negative")),
+        );
+    }
     events.sort_unstable_by_key(|(start, end, group)| (*start, *end, *group));
 
     let mut collapsed: Vec<(usize, usize, &'static str)> = Vec::new();
@@ -1507,6 +1598,66 @@ mod tests {
 
         assert!(!result.model_applied);
         assert_eq!(corrector.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn bounded_spoken_repairs_preserve_the_final_fact() {
+        for (input, output) in [
+            ("我们周三，不对，周四去开会", "我们周四去开会。"),
+            ("不要不要删除这个文件", "不要删除这个文件。"),
+            ("预算十五元", "预算 15 元。"),
+            ("温度二十六度", "温度 26 度。"),
+            ("需要 1 2 3 这三个编号", "需要 1、2、3 这三个编号。"),
+            ("5 元，10 元", "- 5 元\n- 10 元"),
+        ] {
+            assert!(
+                validate_general_integrity(input, output, lumen_prompts::CleanupLevel::Medium)
+                    .is_ok(),
+                "{input}"
+            );
+            assert!(validate_context_integrity(input, output).is_ok(), "{input}");
+        }
+        for (input, output) in [
+            ("我们周三，不对，周四去开会", "我们周三去开会。"),
+            ("不要不要删除", "删除"),
+            ("预算十五元", "预算 50 元。"),
+            ("需要 12 34", "需要 1 234"),
+            ("气温 -5 度", "气温 5 度"),
+            ("气温5度", "- 5度"),
+            ("- 5度\n- 10度", "5度，10度"),
+            ("周三不对外开放，周四开会", "周四开会"),
+        ] {
+            assert!(
+                validate_general_integrity(input, output, lumen_prompts::CleanupLevel::Medium)
+                    .is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_scope_and_time_stay_with_the_same_fact() {
+        for (input, output) in [
+            ("今天不发，明天发", "今天发，明天不发"),
+            ("周一没到，周二到了", "周一到了，周二没到"),
+            ("不是12号，是14号", "是12号，不是14号"),
+            ("上午8点和9点", "8点和上午9点"),
+            ("not 12 but 16", "12 but not 16"),
+            ("不删除，只保存", "删除，不保存"),
+            ("别清空，先保存", "清空，先别保存"),
+            ("do not send, save", "send, do not save"),
+            ("明天上午讨论", "后天上午讨论"),
+        ] {
+            assert!(validate_dictation_facts(input, output).is_err(), "{input}");
+        }
+        for (input, output) in [
+            ("今天先别发明天再发", "今天先别发，明天再发。"),
+            ("上午九点没到", "上午 9 点没到。"),
+            ("周三特别忙", "周三，特别忙。"),
+            ("NOT 12 but 16", "Not 12, but 16."),
+        ] {
+            assert!(validate_dictation_facts(input, output).is_ok(), "{input}");
+        }
     }
 
     #[test]

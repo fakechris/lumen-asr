@@ -33,10 +33,10 @@ const FALLBACK_REASON_LABELS: Record<string, string> = {
 export function correctorFallbackReasonLabel(reason?: string | null): string {
   if (!reason) return FALLBACK_REASON_LABELS.model_not_applied;
   if (reason.startsWith("tail_") && reason !== "tail_timeout") {
-    const detail = FALLBACK_REASON_LABELS[reason.slice(5)] || "校对未应用";
+    const detail = FALLBACK_REASON_LABELS[reason.slice(5).replace(/-/g, "_")] || "校对未应用";
     return `末段${detail}，已保留前文校对和末段原文`;
   }
-  return FALLBACK_REASON_LABELS[reason] || `AI 修订回退（${reason}）`;
+  return FALLBACK_REASON_LABELS[reason.replace(/-/g, "_")] || `AI 修订回退（${reason}）`;
 }
 
 export function correctorFallbackNotice(reason?: string | null): string {

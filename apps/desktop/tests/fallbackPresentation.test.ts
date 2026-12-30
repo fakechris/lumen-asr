@@ -99,3 +99,11 @@ test("a rejected tail does not report the entire correction as lost", () => {
   assert.equal(correctorFallbackNotice(reason), "末段数字或编号保护检查未通过，已保留前文校对和末段原文");
   assert.equal(correctorFallbackKeptText(reason), correctorFallbackNotice(reason));
 });
+
+test("labels hyphenated rejection reasons from the backend", () => {
+  for (const key of ["output-expanded", "output-foreign", "quoted-payload"]) {
+    const detail = correctorFallbackReasonLabel(key.replace(/-/g, "_"));
+    assert.equal(correctorFallbackReasonLabel(key), detail);
+    assert.ok(correctorFallbackReasonLabel("tail_" + key).includes(detail));
+  }
+});

@@ -253,6 +253,11 @@ impl Cache {
         } else {
             text.to_owned()
         };
+        raw.answer.result.fallback_reason = checked
+            .answer
+            .result
+            .fallback_reason
+            .filter(|r| r.refused_output());
         raw.turn_start = 0;
         raw.output_start = 0;
         self.confirmed = Some(Arc::new(raw));
@@ -664,6 +669,21 @@ impl Revision {
                     if let Some(hit) = cache.reusable(text) {
                         tracing::debug!("reused checked dictation revision");
                         return hit.answer.clone();
+                    }
+                    // A confirmed, already rejected last sentence has no tail
+                    // to split. Keep the checked prefix and the original sentence
+                    // without submitting the entire recording a second time.
+                    if adaptive {
+                        if let Some(item) = cache.confirmed.as_ref().filter(|item| {
+                            item.source == text
+                                && !item.answer.result.model_applied
+                                && item.answer.result.fallback_reason.is_some()
+                                && item.answer.result.text != text
+                        }) {
+                            let mut answer = item.answer.clone();
+                            answer.result.model_applied = true;
+                            return answer;
+                        }
                     }
                     // The pre-release deferral may describe the same text
                     // that is now in flight. Let that request publish before
@@ -1342,6 +1362,27 @@ mod tests {
         let msg: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
         assert_eq!(msg.as_array().unwrap().len(), 2);
         assert_eq!(msg[1]["content"], "下午开会。");
+    }
+
+    #[tokio::test]
+    async fn confirmed_rejection_at_release_keeps_checked_prefix_without_retry() {
+        for elapsed in [Duration::ZERO, FINAL_BUDGET] {
+            let (mut cfg, server) = mock(vec!["准备完成。", "还剩8天。"]).await;
+            cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+            let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+            let text = "嗯，准备完成。还剩6天。";
+            submit(&mut worker, "嗯，准备完成。", false).await;
+            submit(&mut worker, text, false).await;
+            let out = worker.finish_after(&cfg, text, elapsed).await;
+            assert_eq!(out.result.text, "准备完成。还剩6天。");
+            assert!(out.result.model_applied);
+            assert!(out.result.discarded_text.is_none());
+            assert_eq!(
+                out.result.fallback_reason,
+                Some(CorrectorFallbackReason::ContextProtectedTokenMismatch)
+            );
+            assert_eq!(server.await.unwrap().len(), 2);
+        }
     }
 
     #[tokio::test]

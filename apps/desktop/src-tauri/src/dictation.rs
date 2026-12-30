@@ -35,6 +35,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 static TARGET: Mutex<Option<FrontmostTarget>> = Mutex::new(None);
 static SELECTION: Mutex<Option<lumen_platform_macos::SelectionTarget>> = Mutex::new(None);
 
+fn rewrite_command(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("改写选区")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['，', ',', '：', ':', '。', ' ']))
+}
+
 fn rewrite_instruction(text: &str) -> Option<&str> {
     let rest = text.trim().strip_prefix("改写选区")?;
     let instruction = rest.trim_start_matches(['，', ',', '：', ':', '。', ' ']);
@@ -1455,7 +1461,7 @@ pub async fn stop_and_transcribe_inner(
 
     let requested_rewrite = cfg.output.selection_rewrite
         && matches!(intent, IntentSpec::Default)
-        && asr_text.trim_start().starts_with("改写选区");
+        && rewrite_command(&asr_text);
     let rewrite = requested_rewrite
         .then(|| rewrite_instruction(&asr_text))
         .flatten();
@@ -1602,7 +1608,7 @@ pub async fn stop_and_transcribe_inner(
     if requested_rewrite {
         let result = selection
             .filter(|_| correction.model_applied && !corrected_text.is_empty())
-            .map(|s| s.replace(&corrected_text));
+            .map(|s| s.replace_with_policy(&corrected_text, cfg.inject.preserve_clipboard));
         match result {
             Some(Ok(receipt)) => {
                 insert_strategy = InsertStrategy::Paste;
@@ -3771,6 +3777,9 @@ mod attempt_metric_tests {
         assert_eq!(rewrite_instruction("改写选区。"), None);
         assert_eq!(rewrite_instruction("请解释改写选区，正式一些"), None);
         assert_eq!(rewrite_instruction("改写选区功能"), None);
+        assert!(!rewrite_command("改写选区功能需要测试"));
+        assert!(rewrite_command("改写选区。"));
+        assert!(rewrite_command("改写选区，简短一些"));
     }
 
     #[test]
