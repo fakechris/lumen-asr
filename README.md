@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest release: <a href="https://github.com/fakechris/lumen-asr/releases/tag/v0.4.0">v0.4.0</a></strong> (2026-11-24) · <a href="./docs/RELEASE_NOTES.md">What’s new</a> · <a href="https://github.com/fakechris/lumen-asr/releases">All releases</a>
+  <strong>Latest release: <a href="https://github.com/fakechris/lumen-asr/releases/tag/v0.5.0">v0.5.0</a></strong> (2026-12-29) · <a href="./docs/RELEASE_NOTES.md">What’s new</a> · <a href="https://github.com/fakechris/lumen-asr/releases">All releases</a>
 </p>
 
 <p align="center">
@@ -40,13 +40,12 @@
 
 Details and engine choices below.
 
-### What’s new in v0.4.0
+### What’s new in v0.5.0
 
-- **Meetings** — dual-track recording (mic + system audio), speaker diarization with a voiceprint library, structured minutes from templates, **draft minutes within seconds** of stopping, a **local recap** when no AI is configured, crash-safe live transcript journal, serial processing queue with resume after restart
-- **Ask your meetings** — full-text search over titles, transcripts, minutes and notes (Chinese included), and natural-language questions answered from your meeting library with clickable citations to the exact moment
-- **Realtime dictation** (opt-in, OpenAI / Volcengine) with a live preview in the capsule and hotwords from your dictionary
-- **More reliable insertion** — Esc cancels a dictation, Lumen verifies the paste actually landed, and your original clipboard (images and rich text included) is restored only when nobody else wrote to it
-- **Safer AI cleanup** — output integrity guard, truncation detection and relevance-bounded dictionary injection; API keys move to the macOS Keychain in release builds
+- **Dictation** supports two-pass recognition and optional correction during pauses. If the last correction fails, verified sentences can still be used.
+- **Text insertion on macOS** checks the target and reports unconfirmed pastes. You can also opt into voice instructions for rewriting selected text.
+- **Meetings** support recovery, continuation, live questions and minutes review.
+- **Model settings** support multiple saved profiles and refreshing the available models.
 
 Full notes: [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md).
 
@@ -355,7 +354,7 @@ not paused; this option does not change the system mute switch.
 
 <p align="right"><a href="#english">English</a> · <a href="#中文">中文</a></p>
 
-**最新版本：[v0.4.0](https://github.com/fakechris/lumen-asr/releases/tag/v0.4.0)**（2026-11-24）· [更新内容](./docs/RELEASE_NOTES.md) · [全部版本](https://github.com/fakechris/lumen-asr/releases)
+**最新版本：[v0.5.0](https://github.com/fakechris/lumen-asr/releases/tag/v0.5.0)**（2026-12-29）· [更新内容](./docs/RELEASE_NOTES.md) · [全部版本](https://github.com/fakechris/lumen-asr/releases)
 
 ### 快速开始
 
@@ -366,13 +365,12 @@ not paused; this option does not change the system mute switch.
 
 细节与引擎选择见下文。
 
-### v0.4.0 新增
+### v0.5.0 新增
 
-- **会议**：麦克风 + 系统音频双轨录音；说话人分离与声纹库；按模板生成结构化纪要；停止后**几秒内出草稿纪要**；未配置 AI 时生成**本地摘要**；实时稿防崩溃日志；会后处理串行排队、重启后继续
-- **问会议**：标题、逐字稿、纪要、笔记全文搜索（支持中文）；用自然语言提问，答案只依据会议库，并附可点击跳转到具体时间点的出处
-- **实时听写**（可选，OpenAI / 火山引擎）：胶囊实时预览，词库作为热词
-- **插入更可靠**：Esc 取消听写；确认文字真的落进输入框；原剪贴板（含图片、富文本）只在没被别人改动时才恢复
-- **AI 整理更安全**：输出完整性防护、截断检测、词库按相关度注入；正式发布版把 API Key 存进 macOS 钥匙串
+- **听写**支持二遍识别和停顿预修正。末段校对失败时，可以保留已经校对的前文。
+- **macOS 文本写入**会检查目标，无法确认粘贴结果时会提示。开启选区改写后，可以用语音指令修改选中的文字。
+- **会议**支持中断恢复、续录、实时提问和纪要复核。
+- **模型设置**支持保存多份配置，并刷新各配置下的可用模型。
 
 完整说明见 [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md)。
 
