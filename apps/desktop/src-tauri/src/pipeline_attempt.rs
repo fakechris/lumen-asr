@@ -417,10 +417,11 @@ pub(crate) fn record_correction(
     let text = result.text.trim().to_string();
     let outcome_identity = corrector_outcome_identity(run, result.model_applied);
     let engine = outcome_identity.engine;
-    let partial_timeout = result.model_applied
-        && result.fallback_reason == Some(lumen_corrector::CorrectorFallbackReason::Timeout);
-    let fallback_reason = if partial_timeout {
-        Some("tail_timeout".to_owned())
+    let partial = result.model_applied && result.fallback_reason.is_some();
+    let fallback_reason = if partial {
+        result
+            .fallback_reason
+            .map(|reason| format!("tail_{}", reason.as_str()))
     } else {
         outcome_identity.fallback.then(|| {
             result
@@ -432,7 +433,7 @@ pub(crate) fn record_correction(
     };
     attempt.corrected = Some(text.clone());
     attempt.pipeline_identity.corrector_engine = engine.clone();
-    attempt.pipeline_metrics.corrector_fallback = outcome_identity.fallback || partial_timeout;
+    attempt.pipeline_metrics.corrector_fallback = outcome_identity.fallback || partial;
     attempt.pipeline_metrics.corrector_candidate = result.discarded_text.and_then(|value| {
         let trimmed = value.trim().to_string();
         if trimmed.is_empty() || trimmed == text {

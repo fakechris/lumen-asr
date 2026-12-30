@@ -214,17 +214,24 @@ impl Cache {
         self.recent.truncate(3);
     }
 
+    fn partial(&self, text: &str, reason: CorrectorFallbackReason) -> Option<CorrectOutcome> {
+        let (item, tail) = self.split(text)?;
+        // A rejected turn has already been replaced by its exact source in
+        // retain_source. Only previous verified differences can survive here.
+        if item.source == item.answer.result.text {
+            return None;
+        }
+        let mut answer = item.answer.clone();
+        answer.result.model_applied = true;
+        answer.result.text.push_str(tail);
+        answer.result.fallback_reason = Some(reason);
+        answer.result.discarded_text = None;
+        Some(answer)
+    }
+
     fn timed_out(&self, text: &str) -> CorrectOutcome {
-        if let Some((item, tail)) = self.split(text) {
-            // retain_source replaces a rejected turn with its verbatim
-            // source. Any remaining difference is a prior accepted edit.
-            if item.source != item.answer.result.text {
-                let mut answer = item.answer.clone();
-                answer.result.model_applied = true;
-                answer.result.text.push_str(tail);
-                answer.result.fallback_reason = Some(CorrectorFallbackReason::Timeout);
-                return answer;
-            }
+        if let Some(answer) = self.partial(text, CorrectorFallbackReason::Timeout) {
+            return answer;
         }
         let mut result = lumen_corrector::preprocess_only(text, &Default::default());
         result.text = text.to_owned();
@@ -658,7 +665,15 @@ impl Revision {
                         tracing::debug!("reused checked dictation revision");
                         return hit.answer.clone();
                     }
-                    cache.deferred.as_deref() == Some(source.as_str())
+                    // The pre-release deferral may describe the same text
+                    // that is now in flight. Let that request publish before
+                    // deciding whether a final request is necessary.
+                    let running = self
+                        .active
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.text == source);
+                    (!running && cache.deferred.as_deref() == Some(source.as_str()))
                         || [&cache.confirmed, &cache.draft]
                             .iter()
                             .any(|entry| entry.as_ref().is_some_and(|item| item.source == source))
@@ -687,6 +702,15 @@ impl Revision {
             }
         };
         if !answer.result.model_applied || answer.result.text.trim().is_empty() {
+            if adaptive {
+                if let Some(partial) = answer
+                    .result
+                    .fallback_reason
+                    .and_then(|reason| self.output.borrow().partial(text, reason))
+                {
+                    return partial;
+                }
+            }
             answer.result.model_applied = false;
             answer.result.text = text.to_owned();
         }
@@ -1221,6 +1245,55 @@ mod tests {
         let answer = worker.finish(&cfg, &text).await;
         assert_eq!(answer.result.text, format!("{text}。"));
         assert_eq!(server.await.unwrap().len(), MAX_EARLY_REQUESTS + 1);
+    }
+
+    #[tokio::test]
+    async fn final_waits_for_an_active_release_even_when_the_preview_was_deferred() {
+        let mut replies = vec!["开始。"; MAX_EARLY_REQUESTS];
+        replies.push("明天见。");
+        let (mut cfg, server) = mock(replies).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let mut text = String::new();
+        for _ in 0..MAX_EARLY_REQUESTS {
+            text.push_str("开始。");
+            submit(&mut worker, &text, false).await;
+        }
+        text.push_str("明天见");
+        submit(&mut worker, &text, true).await;
+        assert!(worker.output.borrow().deferred.is_some());
+        worker.active.borrow_and_update();
+        worker.sender().send_replace(Snapshot {
+            text: text.clone(),
+            preview: true,
+            released: true,
+            confirmed_bytes: 0,
+        });
+        tokio::time::timeout(Duration::from_secs(3), worker.active.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(worker.active.borrow().is_some());
+        let answer = worker.finish(&cfg, &text).await;
+        assert_eq!(answer.result.text, format!("{text}。"));
+        assert_eq!(server.await.unwrap().len(), MAX_EARLY_REQUESTS + 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_final_tail_preserves_valid_prefix_and_original_quantity() {
+        let (mut cfg, server) = mock(vec!["明天开会。", "下午5点见。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "嗯，明天开会。", false).await;
+        let answer = worker.finish(&cfg, "嗯，明天开会。  下午3点见。").await;
+        assert_eq!(answer.result.text, "明天开会。  下午3点见。");
+        assert_eq!(
+            answer.result.fallback_reason,
+            Some(CorrectorFallbackReason::ContextProtectedTokenMismatch)
+        );
+        assert!(answer.result.model_applied);
+        assert!(answer.result.discarded_text.is_none());
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     #[tokio::test]
