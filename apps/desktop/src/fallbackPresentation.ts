@@ -32,11 +32,15 @@ const FALLBACK_REASON_LABELS: Record<string, string> = {
 
 export function correctorFallbackReasonLabel(reason?: string | null): string {
   if (!reason) return FALLBACK_REASON_LABELS.model_not_applied;
-  return FALLBACK_REASON_LABELS[reason] || `AI 修订回退（${reason}）`;
+  if (reason.startsWith("tail_") && reason !== "tail_timeout") {
+    const detail = FALLBACK_REASON_LABELS[reason.slice(5).replace(/-/g, "_")] || "校对未应用";
+    return `末段${detail}，已保留前文校对和末段原文`;
+  }
+  return FALLBACK_REASON_LABELS[reason.replace(/-/g, "_")] || `AI 修订回退（${reason}）`;
 }
 
 export function correctorFallbackNotice(reason?: string | null): string {
-  if (reason === "tail_timeout") return correctorFallbackReasonLabel(reason);
+  if (reason?.startsWith("tail_")) return correctorFallbackReasonLabel(reason);
   return `识别完成，校对未应用：${correctorFallbackReasonLabel(reason)}`;
 }
 
@@ -54,7 +58,7 @@ const PROVIDER_FAILURES = new Set([
 /** History copy. Provider failures did call the model; integrity failures did not call it again. */
 export function correctorFallbackKeptText(reason?: string | null): string {
   const label = correctorFallbackReasonLabel(reason);
-  if (reason === "tail_timeout") return label;
+  if (reason?.startsWith("tail_")) return label;
   if (reason && PROVIDER_FAILURES.has(reason)) {
     return `${label}。已保留识别文本。`;
   }

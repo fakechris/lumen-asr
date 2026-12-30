@@ -212,6 +212,9 @@ export const api = {
     timeoutSecs?: number;
     cleanup?: string;
     cleanupProfile?: string;
+    appCleanup?: Record<string, string>;
+    selectionRewrite?: boolean;
+    diskCapture?: boolean;
     style?: string;
     casing?: string;
     punctuation?: string;

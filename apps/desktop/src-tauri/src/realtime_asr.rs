@@ -57,6 +57,7 @@ pub struct RealtimeConfig {
     pub two_pass: bool,
     pub preview_on_pause: bool,
     pub(crate) confirmed: Option<tokio::sync::watch::Sender<Snapshot>>,
+    pub(crate) boundaries: Option<tokio::sync::mpsc::Sender<String>>,
 }
 
 impl Default for RealtimeConfig {
@@ -72,6 +73,7 @@ impl Default for RealtimeConfig {
             two_pass: false,
             preview_on_pause: false,
             confirmed: None,
+            boundaries: None,
         }
     }
 }
@@ -551,6 +553,7 @@ impl RealtimeSession {
 
         let request_json = volc_payload(config);
         let confirmed = config.confirmed.clone();
+        let boundaries = config.boundaries.clone();
         let adaptive = config.preview_on_pause;
         let two_pass = config.two_pass;
         let mut writer = writer;
@@ -635,9 +638,17 @@ impl RealtimeSession {
                                     // newer pause draft in the shared worker queue.
                                     if prefix != last_confirmed {
                                         last_confirmed.clone_from(&prefix);
+                                        if adaptive && prefix.len() <= MAX_SNAPSHOT_BYTES {
+                                            if let Some(queue) = &boundaries {
+                                                // Never stall ASR. The latest full snapshot
+                                                // remains available even when the FIFO fills.
+                                                let _ = queue.try_send(prefix.clone());
+                                            }
+                                        }
                                         sender.send_replace(Snapshot {
                                             text: prefix,
                                             preview: false,
+                                            released: false,
                                             confirmed_bytes: 0,
                                         });
                                     }
@@ -1449,8 +1460,23 @@ impl Pause {
     // A short trailing pause is meaningful once the user has released the
     // hotkey. No further partial is guaranteed before the final response.
     fn release(&self, rate: u32, text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
-        if self.voiced && rate > 0 && self.quiet >= rate as usize / 5 {
-            offer_preview(text, sender);
+        // A confirmed prefix makes even a zero-pause tail worth trying.
+        // Keep the silence gate for short, wholly speculative utterances.
+        let has_tail = {
+            let current = sender.borrow();
+            let end = if current.preview {
+                current.confirmed_bytes
+            } else {
+                current.text.len()
+            };
+            end > 0
+                && current.text.get(..end).is_some_and(|prefix| {
+                    text.strip_prefix(prefix)
+                        .is_some_and(|tail| !tail.trim().is_empty())
+                })
+        };
+        if has_tail || (self.voiced && rate > 0 && self.quiet >= rate as usize / 5) {
+            offer_preview(text, sender, true);
         }
     }
 
@@ -1459,18 +1485,22 @@ impl Pause {
         if !self.ready || text.is_empty() {
             return;
         }
-        offer_preview(text, sender);
+        offer_preview(text, sender, false);
         self.voiced = false;
         self.ready = false;
     }
 }
 
-fn offer_preview(text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
+fn offer_preview(text: &str, sender: &tokio::sync::watch::Sender<Snapshot>, released: bool) {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_SNAPSHOT_BYTES {
         return;
     }
     sender.send_if_modified(|previous| {
+        if previous.text == text && previous.preview && released && !previous.released {
+            previous.released = true;
+            return true;
+        }
         if previous.text.starts_with(text) {
             return false;
         }
@@ -1487,6 +1517,7 @@ fn offer_preview(text: &str, sender: &tokio::sync::watch::Sender<Snapshot>) {
         *previous = Snapshot {
             text: text.to_owned(),
             preview: true,
+            released,
             confirmed_bytes,
         };
         true
@@ -1602,7 +1633,7 @@ async fn run_pump_inner(
     let mut forward = |event: &RealtimeEvent| {
         if let RealtimeEvent::Partial { text } = event {
             if let Some(sender) = preview {
-                offer_preview(text, sender);
+                offer_preview(text, sender, true);
             }
             *partial.lock() = text.clone();
             if let Some(sink) = on_partial.as_ref() {
@@ -2186,15 +2217,27 @@ mod two_pass_tests {
     }
 
     #[test]
+    fn immediate_release_offers_only_a_matching_confirmed_tail() {
+        let (tx, rx) = tokio::sync::watch::channel(Snapshot::from("周五开会。"));
+        let mut pause = Pause::default();
+        pause.push(&[0.1; 320], 16000);
+        pause.release(16000, "周三开会。带电脑", &tx);
+        assert!(!rx.borrow().released);
+        pause.release(16000, "周五开会。带电脑", &tx);
+        assert!(rx.borrow().released);
+        assert_eq!(rx.borrow().confirmed_bytes, "周五开会。".len());
+    }
+
+    #[test]
     fn only_verbatim_confirmations_survive_successive_previews() {
         let (sender, rx) = tokio::sync::watch::channel(Snapshot::from("明天。"));
         for text in ["明天。下", "明天。下午见"] {
-            offer_preview(text, &sender);
+            offer_preview(text, &sender, false);
             assert_eq!(rx.borrow().confirmed_bytes, "明天。".len());
         }
-        offer_preview("后天。下午见", &sender);
+        offer_preview("后天。下午见", &sender, false);
         assert_eq!(rx.borrow().confirmed_bytes, 0);
-        offer_preview("明天。下午见。", &sender);
+        offer_preview("明天。下午见。", &sender, false);
         assert_eq!(rx.borrow().confirmed_bytes, 0);
     }
 
@@ -2380,6 +2423,7 @@ mod two_pass_tests {
         tx.send_replace(Snapshot {
             text: "明天开会。先别发".into(),
             preview: true,
+            released: false,
             confirmed_bytes: 0,
         });
         tap.send(lumen_asr::LiveChunk {

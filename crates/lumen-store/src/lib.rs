@@ -205,6 +205,8 @@ pub enum InsertionOutcome {
     #[default]
     NotRequested,
     Copied,
+    Sent,
+    Blocked,
     Inserted,
     Failed,
     #[serde(other)]
@@ -3677,6 +3679,8 @@ mod tests {
         for outcome in [
             InsertionOutcome::NotRequested,
             InsertionOutcome::Copied,
+            InsertionOutcome::Sent,
+            InsertionOutcome::Blocked,
             InsertionOutcome::Failed,
         ] {
             metrics.set_insertion_outcome(outcome);

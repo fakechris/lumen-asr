@@ -32,6 +32,9 @@ pub struct CorrectorStatus {
     pub cleanup: String,
     /// qwen | default — identifies which persisted ASR-specific profile is active.
     pub cleanup_profile: String,
+    pub app_cleanup: std::collections::BTreeMap<String, String>,
+    pub selection_rewrite: bool,
+    pub disk_capture: bool,
     pub style: String,
     pub casing: String,
     pub punctuation: String,
@@ -56,6 +59,9 @@ pub struct CorrectorConfigInput {
     pub cleanup: Option<String>,
     /// qwen | default — reject stale writes if the active ASR profile changed.
     pub cleanup_profile: Option<String>,
+    pub app_cleanup: Option<std::collections::BTreeMap<String, String>>,
+    pub selection_rewrite: Option<bool>,
+    pub disk_capture: Option<bool>,
     pub style: Option<String>,
     pub casing: Option<String>,
     pub punctuation: Option<String>,
@@ -268,6 +274,18 @@ pub fn save_corrector_config(
     if action == "update" && input.cleanup.is_some() {
         validate_cleanup_profile(&guard, input.cleanup_profile.as_deref())?;
     }
+    if let Some(rules) = &input.app_cleanup {
+        if rules.len() > 100
+            || rules.iter().any(|(key, value)| {
+                key.trim().is_empty()
+                    || key.len() > 256
+                    || key.trim() != key
+                    || lumen_prompts::CleanupLevel::parse(value).is_none()
+            })
+        {
+            return Err("应用规则需要有效的应用名称和整理级别，最多 100 条".into());
+        }
+    }
     apply_corrector_globals(&mut guard, &input);
     match action.as_str() {
         "update" => apply_profile_update(&mut guard, &input),
@@ -412,6 +430,15 @@ fn apply_output_settings(
             .output
             .set_cleanup_for_asr_provider(&asr_provider, &v)?;
     }
+    if let Some(rules) = &input.app_cleanup {
+        guard.output.app_cleanup.clone_from(rules);
+    }
+    if let Some(value) = input.disk_capture {
+        guard.output.disk_capture = value;
+    }
+    if let Some(value) = input.selection_rewrite {
+        guard.output.selection_rewrite = value;
+    }
     if let Some(v) = input.style.clone() {
         if lumen_prompts::Style::parse(&v).is_some() {
             guard.output.style = v.to_ascii_lowercase();
@@ -469,6 +496,9 @@ pub(crate) fn status_from(cfg: &AppConfig) -> CorrectorStatus {
             .output
             .cleanup_profile_for_asr_provider(&cfg.asr.provider)
             .into(),
+        app_cleanup: cfg.output.app_cleanup.clone(),
+        selection_rewrite: cfg.output.selection_rewrite,
+        disk_capture: cfg.output.disk_capture,
         style: cfg.output.style().as_str().into(),
         casing: cfg.output.casing().as_str().into(),
         punctuation: cfg.output.punctuation().as_str().into(),

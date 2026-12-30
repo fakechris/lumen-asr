@@ -519,3 +519,82 @@ mod ax {
         }
     }
 }
+
+/// An explicit, one-use replacement target. Never serialize the source field.
+pub struct SelectionTarget {
+    #[cfg(target_os = "macos")]
+    element: ax::AxElement,
+    #[cfg(target_os = "macos")]
+    before: SurfaceSnapshot,
+    pub(crate) pid: u32,
+    selected: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn selected_slice(text: &str, start: usize, length: usize) -> Option<String> {
+    if length == 0 || length > 4096 {
+        return None;
+    }
+    let units: Vec<_> = text.encode_utf16().collect();
+    String::from_utf16(units.get(start..start.checked_add(length)?)?)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+impl SelectionTarget {
+    pub fn capture(pid: u32) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let element = ax::focused_element(pid).ok()?;
+            if ax::identity(&element).subrole == "AXSecureTextField" {
+                return None;
+            }
+            let before = ax::snapshot(&element).ok()?;
+            let range = before.selection.as_ref()?;
+            let selected = selected_slice(&before.text, range.location_utf16, range.length_utf16)?;
+            Some(Self {
+                pid,
+                element,
+                before,
+                selected,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    pub fn current_text(&self) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        {
+            if crate::frontmost_target_native()?.process_id != Some(self.pid) {
+                return None;
+            }
+            let now = ax::focused_element(self.pid).ok()?;
+            if !ax::same_element(&self.element, &now)
+                || ax::identity(&now).subrole == "AXSecureTextField"
+            {
+                return None;
+            }
+            let snapshot = ax::snapshot(&now).ok()?;
+            (snapshot.text == self.before.text && snapshot.selection == self.before.selection)
+                .then_some(self.selected.as_str())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &self.selected;
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_text_uses_complete_utf16_ranges_only() {
+    assert_eq!(selected_slice("甲🚀乙", 1, 2).as_deref(), Some("🚀"));
+    assert_eq!(selected_slice("甲🚀乙", 2, 1), None);
+    assert_eq!(selected_slice("甲🚀乙", usize::MAX, 1), None);
+    assert_eq!(selected_slice("空", 0, 0), None);
+}

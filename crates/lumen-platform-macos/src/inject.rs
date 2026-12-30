@@ -52,7 +52,15 @@ struct ProcessInjector(Option<u32>);
 #[async_trait]
 impl TextInjectorBackend for ProcessInjector {
     async fn paste_with_restore(&self, text: &str, preserve: bool) -> Result<(), InjectError> {
-        paste_with_restore_sync(text, preserve, self.0)
+        paste_with_restore_sync(text, preserve, self.0, None).map(|_| ())
+    }
+
+    async fn paste_receipt(
+        &self,
+        text: &str,
+        preserve: bool,
+    ) -> Result<lumen_inject::PasteReceipt, InjectError> {
+        paste_with_restore_sync(text, preserve, self.0, None)
     }
 
     async fn ax_insert(&self, text: &str) -> Result<(), InjectError> {
@@ -71,7 +79,15 @@ impl TextInjectorBackend for ProcessInjector {
 #[async_trait]
 impl TextInjectorBackend for MacTextInjectorBackend {
     async fn paste_with_restore(&self, text: &str, preserve: bool) -> Result<(), InjectError> {
-        paste_with_restore_sync(text, preserve, None)
+        paste_with_restore_sync(text, preserve, None, None).map(|_| ())
+    }
+
+    async fn paste_receipt(
+        &self,
+        text: &str,
+        preserve: bool,
+    ) -> Result<lumen_inject::PasteReceipt, InjectError> {
+        paste_with_restore_sync(text, preserve, None, None)
     }
 
     async fn ax_insert(&self, text: &str) -> Result<(), InjectError> {
@@ -91,13 +107,29 @@ impl TextInjectorBackend for MacTextInjectorBackend {
     }
 }
 
+impl crate::SelectionTarget {
+    pub fn replace(self, text: &str) -> Result<lumen_inject::PasteReceipt, InjectError> {
+        self.replace_with_policy(text, true)
+    }
+
+    pub fn replace_with_policy(
+        self,
+        text: &str,
+        preserve: bool,
+    ) -> Result<lumen_inject::PasteReceipt, InjectError> {
+        paste_with_restore_sync(text, preserve, Some(self.pid), Some(&self))
+    }
+}
+
 fn paste_with_restore_sync(
     text: &str,
     preserve: bool,
     expected: Option<u32>,
-) -> Result<(), InjectError> {
+    selection: Option<&crate::SelectionTarget>,
+) -> Result<lumen_inject::PasteReceipt, InjectError> {
+    let mut receipt = lumen_inject::PasteReceipt::default();
     if text.is_empty() {
-        return Ok(());
+        return Ok(receipt);
     }
 
     let target =
@@ -106,6 +138,9 @@ fn paste_with_restore_sync(
 
     if FocusedField::secure() {
         return Err(InjectError::SecureField);
+    }
+    if selection.is_some_and(|s| s.current_text().is_none()) {
+        return Err(InjectError::Other("selection changed".into()));
     }
     let previous = preserve.then(ClipboardSnapshot::capture);
 
@@ -140,9 +175,11 @@ fn paste_with_restore_sync(
     check_secure()?;
     // A PID alone cannot distinguish two editors in the same window.
     // Compare observable contents and selection again before dispatch.
-    let changed = field
-        .as_ref()
-        .is_some_and(|field| field.check() != Landing::NotLanded);
+    let changed = (selection.is_some() && field.is_none())
+        || selection.is_some_and(|s| s.current_text().is_none())
+        || field
+            .as_ref()
+            .is_some_and(|field| field.check() != Landing::NotLanded);
     if clipboard_change_count() != our_change {
         return Err(InjectError::ClipboardChanged);
     }
@@ -160,11 +197,18 @@ fn paste_with_restore_sync(
     simulate_cmd_v(route)?;
 
     if let Some(field) = field.as_ref() {
-        let mut retried = false;
+        // A replacement must never dispatch a second paste.
+        let mut retried = selection.is_some();
         loop {
-            let landing = await_landing(field, text);
+            let (landing, confirmed) = await_landing(field, text);
+            receipt.confirmed = confirmed;
             let clipboard_ours = clipboard_change_count() == our_change;
             if landing == Landing::NotLanded && !clipboard_ours {
+                // The replacement was dispatched. Do not claim it was blocked,
+                // retry the paste or restore over a newer clipboard.
+                if selection.is_some() {
+                    return Ok(lumen_inject::PasteReceipt::default());
+                }
                 return Err(InjectError::ClipboardChanged);
             }
             match next_paste_step(landing, clipboard_ours, retried) {
@@ -208,11 +252,10 @@ fn paste_with_restore_sync(
 
     if let Some(previous) = previous {
         match restore_decision(our_change, clipboard_change_count()) {
-            RestoreDecision::Restore => {
-                if let Err(e) = previous.restore() {
-                    tracing::warn!(error = %e, "clipboard restore failed");
-                }
-            }
+            RestoreDecision::Restore => match previous.restore() {
+                Ok(()) => receipt.restored = true,
+                Err(e) => tracing::warn!(error = %e, "clipboard restore failed"),
+            },
             RestoreDecision::KeepNewerContents => {
                 tracing::info!(
                     "pasteboard changed by another writer during paste; keeping the newer contents"
@@ -220,7 +263,7 @@ fn paste_with_restore_sync(
             }
         }
     }
-    Ok(())
+    Ok(receipt)
 }
 
 /// Time for the target app to consume the pasteboard after ⌘V.
@@ -231,11 +274,11 @@ const LANDING_GRACE: Duration = Duration::from_millis(300);
 const LANDING_POLL: Duration = Duration::from_millis(50);
 
 /// Poll the field until it shows the paste or the grace period runs out.
-fn await_landing(field: &FocusedField, text: &str) -> Landing {
+fn await_landing(field: &FocusedField, text: &str) -> (Landing, bool) {
     let posted = Instant::now();
     thread::sleep(Duration::from_millis(35));
     if field.confirmed_insert(text) {
-        return Landing::Landed;
+        return (Landing::Landed, true);
     }
     // Preserve the full settle and retry windows on ambiguous observations.
     thread::sleep(PASTE_SETTLE.saturating_sub(posted.elapsed()));
@@ -243,7 +286,10 @@ fn await_landing(field: &FocusedField, text: &str) -> Landing {
     loop {
         let landing = field.check();
         if landing != Landing::NotLanded || Instant::now() >= deadline {
-            return landing;
+            return (
+                landing,
+                landing == Landing::Landed && field.confirmed_insert(text),
+            );
         }
         thread::sleep(LANDING_POLL);
     }

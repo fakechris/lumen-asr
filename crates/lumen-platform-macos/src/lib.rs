@@ -25,7 +25,7 @@ pub use calendar::{
     request_access as calendar_request_access, select_event_in_window, CalendarCandidate,
     CalendarEventInfo, CALENDAR_LOOKBACK_MINUTES,
 };
-pub use edit_surface::MacAccessibilitySurfaceAdapter;
+pub use edit_surface::{MacAccessibilitySurfaceAdapter, SelectionTarget};
 pub use esc_hotkey::{esc_cancel_supported, set_esc_cancel_active, set_esc_cancel_handler};
 pub use focused_field::{focused_text_field_snapshot, FocusedTextFieldSnapshot};
 pub use inject::MacTextInjectorBackend;

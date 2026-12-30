@@ -16,6 +16,7 @@ mod corrector_probe;
 mod corrector_svc;
 mod detection_stats;
 mod dictation;
+mod dictation_audio;
 mod dictionary_budget;
 mod edit_learning_runtime;
 mod eval_cmd;
@@ -63,8 +64,8 @@ pub(crate) static MACOS_LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mu
 use config::AppConfig;
 use lumen_asr::{
     default_qwen_dir, default_sensevoice_dir, default_whisper_dir, qwen_ready,
-    resolve_qwen_asr_dir, resolve_sensevoice_dir, sensevoice_ready, whisper_ready, AudioCapture,
-    EngineKind, QwenAsr, QwenAsrConfig, SenseVoiceSherpaAsr, WhisperAsr,
+    resolve_qwen_asr_dir, resolve_sensevoice_dir, sensevoice_ready, whisper_ready, EngineKind,
+    QwenAsr, QwenAsrConfig, SenseVoiceSherpaAsr, WhisperAsr,
 };
 use lumen_platform::{default_data_dir, default_db_path};
 use lumen_store::{SessionArtifactPaths, Store};
@@ -516,7 +517,7 @@ pub struct AppState {
     pub meeting_audio_diag:
         std::sync::Mutex<Option<crate::meeting_audio_diagnostics::MeetingAudioDiagSession>>,
     pub(crate) edit_learning: edit_learning_runtime::DesktopEditLearning,
-    pub audio: AudioCapture,
+    pub audio: dictation_audio::DictationAudio,
     /// Serializes capture transitions and holds attenuation only while recording.
     pub dictation_ducking: Mutex<Option<lumen_platform_macos::AudioDuckingGuard>>,
     /// Independent continuous recorder for meetings (never touches `audio`).
@@ -673,7 +674,7 @@ pub fn run() {
         "config loaded"
     );
 
-    let audio = AudioCapture::new();
+    let audio = dictation_audio::DictationAudio::default();
     let context = context_capture::ContextRecorder::new(&app_config.context, &data_dir);
     if let Some(ref name) = app_config.audio.device_name {
         if !name.is_empty() {

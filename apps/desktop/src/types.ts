@@ -35,6 +35,9 @@ export type CorrectorStatus = {
   cleanup?: string;
   /** qwen | default */
   cleanupProfile?: string;
+  appCleanup?: Record<string, string>;
+  selectionRewrite?: boolean;
+  diskCapture?: boolean;
   style?: string;
   casing?: string;
   punctuation?: string;
@@ -155,6 +158,8 @@ export type EnhancementMode = "none" | "qwen_shadow" | "unknown";
 export type InsertionOutcome =
   | "not_requested"
   | "copied"
+  | "sent"
+  | "blocked"
   | "inserted"
   | "failed"
   | "unknown";
