@@ -389,6 +389,7 @@ async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
 }
 
 pub(crate) struct Revision {
+    pub(crate) meter: lumen_corrector::meter::Meter,
     input: watch::Sender<Snapshot>,
     boundaries: tokio::sync::mpsc::Sender<String>,
     output: watch::Receiver<Cache>,
@@ -426,6 +427,8 @@ impl Revision {
         let (boundaries, mut pending) = tokio::sync::mpsc::channel::<String>(4);
         let (results, output) = watch::channel(Cache::default());
         let (running, active) = watch::channel(None);
+        let meter = lumen_corrector::meter::Meter::default();
+        let preview_meter = meter.clone();
         let task = tokio::spawn(async move {
             let adaptive = config.asr.volc_dictation_mode == VolcDictationMode::Adaptive;
             let limit = if adaptive {
@@ -548,7 +551,7 @@ impl Revision {
                     last_requested_bytes = text.len();
                     last_request = tokio::time::Instant::now();
                     running.send_replace(Some(input.clone()));
-                    let checked = revise(&config, text, &cache).await;
+                    let checked = preview_meter.scope(revise(&config, text, &cache)).await;
                     running.send_replace(None);
                     Arc::new(checked)
                 };
@@ -599,6 +602,7 @@ impl Revision {
             }
         });
         Some(Self {
+            meter,
             boundaries,
             input,
             output,
@@ -643,6 +647,7 @@ impl Revision {
         } else {
             FINAL_BUDGET
         };
+        self.meter.final_budget(remaining);
         if remaining.is_zero() {
             let cache = self.output.borrow();
             return cache
@@ -833,12 +838,33 @@ mod tests {
                         }
                     }
                 }
-                let body=serde_json::json!({"choices":[{"message":{"content":answer},"finish_reason":"stop"}]}).to_string();
+                let body=serde_json::json!({"choices":[{"message":{"content":answer},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2}}).to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
             }
             messages
         });
         (cfg, task)
+    }
+
+    #[tokio::test]
+    async fn preview_and_final_requests_share_only_their_own_attempt_meter() {
+        let (mut cfg, server) = mock(vec!["准备好了。", "收到。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let meter = worker.meter.clone();
+        submit(&mut worker, "准备好了。", false).await;
+        meter.mark_stop();
+        meter
+            .scope(worker.finish_after(&cfg, "准备好了。收到。", Duration::from_millis(300)))
+            .await;
+        assert_eq!(server.await.unwrap().len(), 2);
+        let m = meter.snapshot();
+        assert_eq!((m.before_stop, m.requests, m.responses), (1, 2, 2));
+        assert_eq!((m.input_tokens, m.output_tokens), (Some(18), Some(4)));
+        assert_eq!(
+            m.final_budget_ms,
+            Some((FINAL_BUDGET.as_millis() - 300) as u64)
+        );
     }
 
     #[tokio::test]

@@ -36,6 +36,7 @@ pub(crate) struct PaneSnapshot {
 trait PaneHandle: Send + Sync {
     fn observer_id(&self) -> &'static str;
     fn fingerprint_material(&self) -> String;
+    fn verify_target(&self) -> Result<(), String>;
     fn snapshot(&self) -> Result<PaneSnapshot, String>;
 }
 
@@ -61,6 +62,10 @@ impl LockedPane {
 
     pub fn fingerprint_material(&self) -> String {
         self.inner.fingerprint_material()
+    }
+
+    pub fn verify_target(&self) -> Result<(), String> {
+        self.inner.verify_target()
     }
 
     pub fn snapshot(&self) -> Result<PaneSnapshot, String> {
@@ -729,6 +734,11 @@ impl PaneHandle for HerdrPane {
         )
     }
 
+    fn verify_target(&self) -> Result<(), String> {
+        self.verify_provider()?;
+        self.ensure_current_pane()
+    }
+
     fn snapshot(&self) -> Result<PaneSnapshot, String> {
         self.verify_provider()?;
         self.ensure_current_pane()?;
@@ -939,6 +949,10 @@ impl PaneHandle for TmuxPane {
             self.pane_id,
             self.client_guard.fingerprint_material()
         )
+    }
+
+    fn verify_target(&self) -> Result<(), String> {
+        self.ensure_client_still_targets_pane()
     }
 
     fn snapshot(&self) -> Result<PaneSnapshot, String> {
@@ -1253,6 +1267,10 @@ impl PaneHandle for ZellijPane {
         )
     }
 
+    fn verify_target(&self) -> Result<(), String> {
+        self.ensure_only_client_still_targets_pane()
+    }
+
     fn snapshot(&self) -> Result<PaneSnapshot, String> {
         match self.snapshot_mode {
             ZellijSnapshotMode::TargetedPaneStdout => {
@@ -1498,6 +1516,38 @@ mod tests {
         assert_eq!(
             client_guard.verify(&runner),
             Err("outer_terminal_provider_changed".to_owned())
+        );
+    }
+
+    #[test]
+    fn preparation_checks_identity_without_reading_terminal_text() {
+        struct IdentityOnly;
+        impl CommandRunner for IdentityOnly {
+            fn run(&self, program: &Path, args: &[OsString]) -> Result<CommandOutput, String> {
+                if program == Path::new("herdr") {
+                    assert_eq!(args, [OsString::from("pane"), OsString::from("current")]);
+                    return Ok(CommandOutput {
+                        stdout: br#"{"result":{"pane":{"pane_id":"w7:p2"}}}"#.to_vec(),
+                    });
+                }
+                StaticSystemRunner {
+                    ghostty_identity: "659\nterminal-1\n",
+                    process_list: single_herdr_process_list(),
+                }
+                .run(program, args)
+            }
+        }
+        let mut pane = HerdrPane {
+            executable: PathBuf::from("herdr"),
+            pane_id: "w7:p2".into(),
+            client_guard: bound_herdr_client_guard(),
+            runner: Arc::new(IdentityOnly),
+        };
+        pane.verify_target().unwrap();
+        pane.pane_id = "w7:p3".into();
+        assert_eq!(
+            pane.verify_target().unwrap_err(),
+            "herdr_focused_pane_changed"
         );
     }
 

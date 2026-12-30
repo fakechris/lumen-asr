@@ -26,8 +26,11 @@ pub(crate) struct DesktopEditLearning {
     feedback: Arc<TauriFeedbackSink>,
 }
 
+type InjectionWindow = (std::time::Instant, std::time::Instant);
+
 #[derive(Debug)]
 pub(crate) struct DesktopObservedInsertionOutcome {
+    pub window: Option<InjectionWindow>,
     pub insertion: InsertOutcome,
     pub observation_started: bool,
 }
@@ -196,6 +199,7 @@ impl DesktopEditLearning {
             outcome: Mutex::new(None),
         });
         let pending = self.take_pending();
+        let deferred = pane.is_some();
         let reservation = pane
             .map(|pane| {
                 Arc::new(PaneSurfaceReservation::new(pane, target)) as Arc<dyn SurfaceReservation>
@@ -210,13 +214,15 @@ impl DesktopEditLearning {
                 target_bundle_id = ?target.and_then(|value| value.bundle_id.as_deref()),
                 "edit-learning target unavailable; inserting without observation"
             );
+            let start = std::time::Instant::now();
             let insertion = crate::inject_cmd::insert_with_config(
                 config,
                 text,
                 target.and_then(|app| app.process_id),
             )
             .await?;
-            if is_observable_insertion(insertion.strategy) {
+            let window = Some((start, std::time::Instant::now()));
+            if is_observable_insertion(insertion.strategy) && !insertion.paste_not_landed {
                 self.engine.report_observation_failure(
                     ObservedInsertion {
                         dictation_session_id,
@@ -228,23 +234,37 @@ impl DesktopEditLearning {
                 );
             }
             return Ok(DesktopObservedInsertionOutcome {
+                window,
                 insertion,
                 observation_started: false,
             });
         };
 
-        let result = self
-            .engine
-            .insert(
-                reservation,
-                executor.clone(),
-                ObservedInsertion {
-                    dictation_session_id,
-                    attempt_id,
-                    text: text.to_owned(),
-                },
-            )
-            .await;
+        let observed = ObservedInsertion {
+            dictation_session_id,
+            attempt_id,
+            text: text.to_owned(),
+        };
+        let result = if deferred {
+            let engine = self.engine.clone();
+            let hint = target_hint(target);
+            let failed = observed.clone();
+            self.engine
+                .insert_deferred(reservation, executor.clone(), observed, move |error| {
+                    engine.report_observation_failure(
+                        failed,
+                        &hint,
+                        observation_failure_reason(&error),
+                    );
+                })
+                .await
+                .map(|_| None)
+        } else {
+            self.engine
+                .insert(reservation, executor.clone(), observed)
+                .await
+                .map(Some)
+        };
         let insertion = executor
             .outcome
             .lock()
@@ -252,25 +272,28 @@ impl DesktopEditLearning {
             .clone();
         match result {
             Ok(receipt) => {
-                let insertion = insertion.ok_or_else(|| {
+                let (insertion, window) = insertion.ok_or_else(|| {
                     "edit-learning engine completed without insertion outcome".to_owned()
                 })?;
-                tracing::info!(
-                    edit_session_id = %receipt.edit_session_id,
-                    dictation_session_id = %dictation_session_id,
-                    attempt_id = %attempt_id,
-                    surface_key_hash = %receipt.surface_key_hash,
-                    insertion_strategy = %receipt.insertion_strategy,
-                    "observed insertion registered"
-                );
+                if let Some(receipt) = receipt {
+                    tracing::info!(
+                        edit_session_id = %receipt.edit_session_id,
+                        dictation_session_id = %dictation_session_id,
+                        attempt_id = %attempt_id,
+                        surface_key_hash = %receipt.surface_key_hash,
+                        insertion_strategy = %receipt.insertion_strategy,
+                        "observed insertion registered"
+                    );
+                }
                 Ok(DesktopObservedInsertionOutcome {
+                    window: Some(window),
                     insertion,
                     observation_started: true,
                 })
             }
             Err(error) => {
-                if let Some(insertion) = insertion {
-                    if is_observable_insertion(insertion.strategy) {
+                if let Some((insertion, window)) = insertion {
+                    if is_observable_insertion(insertion.strategy) && !insertion.paste_not_landed {
                         self.engine.report_observation_failure(
                             ObservedInsertion {
                                 dictation_session_id,
@@ -288,6 +311,7 @@ impl DesktopEditLearning {
                         "text inserted but edit-learning observation could not start"
                     );
                     Ok(DesktopObservedInsertionOutcome {
+                        window: Some(window),
                         insertion,
                         observation_started: false,
                     })
@@ -300,6 +324,7 @@ impl DesktopEditLearning {
                         "reserved insertion target changed; copied output instead of risking wrong-field insertion"
                     );
                     Ok(DesktopObservedInsertionOutcome {
+                        window: None,
                         insertion: InsertOutcome {
                             strategy: lumen_core::InsertStrategy::CopyOnly,
                             confirmed: false,
@@ -361,20 +386,27 @@ fn observation_failure_reason(error: &EngineError) -> &'static str {
 struct DesktopInsertionExecutor {
     target_pid: Option<u32>,
     config: InjectConfig,
-    outcome: Mutex<Option<InsertOutcome>>,
+    outcome: Mutex<Option<(InsertOutcome, InjectionWindow)>>,
 }
 
 #[async_trait]
 impl InsertionExecutor for DesktopInsertionExecutor {
     async fn insert(&self, text: &str) -> Result<lumen_edit_learning::InsertionOutcome, String> {
+        let start = std::time::Instant::now();
         let outcome =
             crate::inject_cmd::insert_with_config(&self.config, text, self.target_pid).await?;
+        let observable = is_observable_insertion(outcome.strategy) && !outcome.paste_not_landed;
         let strategy = strategy_name(outcome.strategy).to_owned();
         *self
             .outcome
             .lock()
             .map_err(|_| "edit-learning insertion outcome lock poisoned".to_owned())? =
-            Some(outcome);
+            Some((outcome, (start, std::time::Instant::now())));
+        // Preserve the delivery receipt for the caller, but never look for
+        // an anchor when delivery fell back to the clipboard.
+        if !observable {
+            return Err("no observable insertion".into());
+        }
         Ok(lumen_edit_learning::InsertionOutcome { strategy })
     }
 }
@@ -405,13 +437,12 @@ impl SurfaceReservation for PaneSurfaceReservation {
 
     async fn prepare_insertion(&self) -> Result<(), SurfaceError> {
         let pane = self.pane.clone();
-        tokio::task::spawn_blocking(move || pane.snapshot())
+        tokio::task::spawn_blocking(move || pane.verify_target())
             .await
             .map_err(|_| SurfaceError {
                 kind: SurfaceErrorKind::Internal,
                 code: "pane_prepare_blocking_task_failed".into(),
             })?
-            .map(|_| ())
             .map_err(|code| SurfaceError {
                 kind: SurfaceErrorKind::TargetRemoved,
                 code,

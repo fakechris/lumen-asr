@@ -427,6 +427,8 @@ export const api = {
     recordEvent?: boolean;
   }) => invoke<import("./types").ProcessEditResult>("process_edit", { input }),
 
+  dictationPerformance: (hours: number) =>
+    invoke<import("./performance").Sample[]>("dictation_performance", { hours }),
   listSessions: (limit = 50) =>
     invoke<SessionRecord[]>("list_sessions", { limit }),
 

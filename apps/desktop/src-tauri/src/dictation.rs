@@ -1178,6 +1178,14 @@ pub async fn stop_and_transcribe_inner(
     app: Option<&AppHandle>,
 ) -> Result<TranscribeOutcome, String> {
     let pipeline_started = Instant::now();
+    let meter = state
+        .realtime
+        .lock()
+        .as_ref()
+        .and_then(|h| h.revision.as_ref())
+        .map(|r| r.meter.clone())
+        .unwrap_or_default();
+    meter.mark_stop();
     let clear_unconsumed_edit_target = || {
         state
             .edit_learning
@@ -1481,14 +1489,15 @@ pub async fn stop_and_transcribe_inner(
             local.corrector.use_captured_context = false;
             let start = Instant::now();
             let run = crate::corrector_svc::run_identity(&local, IntentSpec::Default);
-            let mut answer = crate::corrector_svc::run_correct_with_intent_and_context(
-                &local,
-                source,
-                &[],
-                IntentSpec::Default,
-                None,
-            )
-            .await;
+            let mut answer = meter
+                .scope(crate::corrector_svc::run_correct_with_intent_and_context(
+                    &local,
+                    source,
+                    &[],
+                    IntentSpec::Default,
+                    None,
+                ))
+                .await;
             if !answer.result.model_applied {
                 answer.result.text.clone_from(&asr_text);
                 answer.result.discarded_text = None;
@@ -1515,8 +1524,8 @@ pub async fn stop_and_transcribe_inner(
         revision.filter(|r| r.matches(&cfg, &intent) && !enhanced_text.trim().is_empty())
     {
         let start = Instant::now();
-        let answer = worker
-            .finish_after(&cfg, &enhanced_text, pipeline_started.elapsed())
+        let answer = meter
+            .scope(worker.finish_after(&cfg, &enhanced_text, pipeline_started.elapsed()))
             .await;
         attempt.pipeline_metrics.corrector_ms = elapsed_ms(start);
         let run = crate::corrector_svc::run_identity(&cfg, IntentSpec::Default);
@@ -1536,15 +1545,16 @@ pub async fn stop_and_transcribe_inner(
         }
     } else {
         tracing::info!(?intent, "running corrector with session intent");
-        match run_corrector_stage(
-            state,
-            &cfg,
-            &enhanced_text,
-            intent.clone(),
-            captured_context.as_ref(),
-            &mut attempt,
-        )
-        .await
+        match meter
+            .scope(run_corrector_stage(
+                state,
+                &cfg,
+                &enhanced_text,
+                intent.clone(),
+                captured_context.as_ref(),
+                &mut attempt,
+            ))
+            .await
         {
             Ok(correction) => correction,
             Err(error) => {
@@ -1553,6 +1563,12 @@ pub async fn stop_and_transcribe_inner(
             }
         }
     };
+    let timing = attempt
+        .pipeline_metrics
+        .timing
+        .get_or_insert_with(Default::default);
+    timing.ai = meter.snapshot();
+    timing.text_ready_ms = Some(elapsed_ms(pipeline_started));
     let corrected_text = correction.text;
     let corrector_engine = correction.engine;
     let fallback_reason = correction.fallback_reason;
@@ -1676,8 +1692,12 @@ pub async fn stop_and_transcribe_inner(
             };
             insert_notice = Some(copy_only_fallback_notice(clipboard_copied));
         } else {
+            let focus = Instant::now();
             let (current, ready) = prepare_insert(app, target.as_ref()).await;
+            timing.focus_ms = Some(elapsed_ms(focus));
+            let delivery = Instant::now();
             frontmost_before_insert = current;
+            let mut window = None;
             let insertion = if !ready {
                 state
                     .edit_learning
@@ -1704,6 +1724,7 @@ pub async fn stop_and_transcribe_inner(
                     )
                     .await
                     .map(|outcome| {
+                        window = outcome.window;
                         observation_started = outcome.observation_started;
                         outcome.insertion
                     })
@@ -1715,6 +1736,17 @@ pub async fn stop_and_transcribe_inner(
                 )
                 .await
             };
+            let done = Instant::now();
+            timing.delivery_ms = Some(done.duration_since(delivery).as_secs_f64() * 1000.);
+            if let Some((start, end)) = window {
+                timing.before_inject_ms =
+                    Some(start.saturating_duration_since(delivery).as_secs_f64() * 1000.);
+                timing.inject_ms = Some(end.duration_since(start).as_secs_f64() * 1000.);
+                timing.after_inject_ms =
+                    Some(done.saturating_duration_since(end).as_secs_f64() * 1000.);
+            } else if ready && !cfg.learning.post_paste_capture {
+                timing.inject_ms = timing.delivery_ms;
+            }
             match insertion {
                 Ok(out) => {
                     insert_strategy = out.strategy;
@@ -2438,6 +2470,7 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
         two_pass,
         preview_on_pause: asr_cfg.volc_dictation_mode == crate::config::VolcDictationMode::Adaptive,
         confirmed: revision.as_ref().map(|r| r.sender()),
+        clock: None,
         boundaries: revision.as_ref().map(|r| r.boundary_sender()),
         provider: provider.clone(),
         api_key: asr_cfg.api_key.clone(),
@@ -2542,6 +2575,7 @@ async fn finish_realtime(
     recorded_samples: usize,
 ) -> Option<Result<String, String>> {
     let mut handle = state.realtime.lock().take()?;
+    let clock = handle.clock.clone();
     let started_revision = handle.revision.take();
     let two_pass = handle.two_pass;
     let started = Instant::now();
@@ -2554,6 +2588,13 @@ async fn finish_realtime(
         Err(_) => Err("realtime ASR timed out".into()),
     };
     let elapsed = elapsed_ms(started);
+    let mut stream = clock.snapshot();
+    stream.finish_ms = Some(elapsed);
+    attempt
+        .pipeline_metrics
+        .timing
+        .get_or_insert_with(Default::default)
+        .stream = Some(stream);
     attempt.pipeline_metrics.asr_ms = elapsed;
     attempt.pipeline_metrics.asr_rtf = None;
     let mut runtime = lumen_asr::AsrRuntimeDiagnostics::default();

@@ -108,6 +108,19 @@ pub fn build_info() -> BuildInfo {
 // ── Sessions ──────────────────────────────────────────────────────────────
 
 #[tauri::command]
+pub async fn dictation_performance(
+    state: State<'_, AppState>,
+    hours: u32,
+) -> Result<Vec<lumen_store::PerformanceRow>, String> {
+    let since = chrono::Utc::now() - chrono::Duration::hours(hours.clamp(1, 2160) as i64);
+    with_store(&state, |store| {
+        store
+            .dictation_performance(since)
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[tauri::command]
 pub fn list_sessions(
     state: State<'_, AppState>,
     limit: Option<u32>,

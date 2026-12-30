@@ -205,6 +205,7 @@ impl OpenAiCompatCorrector {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<Choice>,
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +289,7 @@ impl Corrector for OpenAiCompatCorrector {
         };
 
         let sent = body.clone();
+        let mut started = crate::meter::sent();
         let mut resp = self.post_json(&url, body).await?;
 
         if !resp.status().is_success() {
@@ -312,6 +314,7 @@ impl Corrector for OpenAiCompatCorrector {
                 None
             };
             if let Some(retry_body) = retry_body {
+                started = crate::meter::sent();
                 resp = self.post_json(&url, retry_body).await?;
                 if resp.status().is_success() {
                     tracing::info!(
@@ -334,12 +337,20 @@ impl Corrector for OpenAiCompatCorrector {
             }
         }
 
+        crate::meter::headers(started);
         let parsed: ChatCompletionResponse = resp
             .json()
             .await
             .map_err(|_| CorrectorError::MalformedResponse)?;
 
         let choice = parsed.choices.first();
+        crate::meter::received(
+            started,
+            choice
+                .and_then(|c| c.message.content.as_deref())
+                .is_some_and(|s| !s.trim().is_empty()),
+            parsed.usage.as_ref(),
+        );
         // A length stop means the answer is only a prefix; inserting it would
         // drop the end of what the user said.
         if choice.and_then(|c| c.finish_reason.as_deref()) == Some("length") {
@@ -967,6 +978,31 @@ Hello world."#;
             err.fallback_reason(),
             crate::CorrectorFallbackReason::OutputTruncated
         );
+    }
+
+    #[tokio::test]
+    async fn completion_usage_is_metered_without_changing_the_request() {
+        let (base, server) = serve_once(
+            r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":23,"completion_tokens":7}}"#,
+        );
+        let corrector = corrector_for(base, CorrectorEngineId::OpenAiCompatible);
+        let meter = crate::meter::Meter::default();
+        meter
+            .scope(corrector.correct(request("ok", None)))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        let stats = meter.snapshot();
+        assert_eq!(
+            (
+                stats.requests,
+                stats.responses,
+                stats.input_tokens,
+                stats.output_tokens
+            ),
+            (1, 1, Some(23), Some(7))
+        );
+        assert!(stats.first_text_ms.is_some() && stats.first_headers_ms <= stats.first_text_ms);
     }
 
     #[tokio::test]
