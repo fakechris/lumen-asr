@@ -21,6 +21,7 @@ const FINAL_BUDGET: Duration = Duration::from_millis(1500);
 pub(crate) struct Snapshot {
     pub text: String,
     pub preview: bool,
+    pub released: bool,
     // Byte boundary of the latest server confirmation still present
     // verbatim in this preview. Never infer it from punctuation alone.
     pub confirmed_bytes: usize,
@@ -31,6 +32,7 @@ impl From<&str> for Snapshot {
         Self {
             text: text.to_owned(),
             preview: false,
+            released: false,
             confirmed_bytes: 0,
         }
     }
@@ -62,13 +64,16 @@ fn sentence_end(s: &str) -> bool {
 
 fn repair_cue(text: &str) -> bool {
     let start: String = text
-        .trim_start()
+        .trim_start_matches(|c: char| c.is_whitespace() || "嗯啊呃，,。…".contains(c))
         .chars()
         .take(32)
         .collect::<String>()
         .to_lowercase();
     [
         "不对",
+        "等一下",
+        "取消刚才",
+        "我改一下",
         "不是",
         "说错",
         "更正",
@@ -365,6 +370,7 @@ async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
 
 pub(crate) struct Revision {
     input: watch::Sender<Snapshot>,
+    boundaries: tokio::sync::mpsc::Sender<String>,
     output: watch::Receiver<Cache>,
     active: watch::Receiver<Option<Snapshot>>,
     task: tokio::task::JoinHandle<()>,
@@ -397,6 +403,7 @@ impl Revision {
         let snapshot = Arc::new(config);
         let config = Arc::clone(&snapshot);
         let (input, mut changes) = watch::channel(Snapshot::default());
+        let (boundaries, mut pending) = tokio::sync::mpsc::channel::<String>(4);
         let (results, output) = watch::channel(Cache::default());
         let (running, active) = watch::channel(None);
         let task = tokio::spawn(async move {
@@ -410,6 +417,7 @@ impl Revision {
             let mut last_requested_bytes = 0;
             let mut last_request = tokio::time::Instant::now();
             let mut cache = Cache::default();
+            let mut release_requested = false;
             let mut last_boundary = String::new();
             let mut revisit_preview = false;
             while revisit_preview || changes.changed().await.is_ok() {
@@ -420,10 +428,32 @@ impl Revision {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 let mut input = changes.borrow_and_update().clone();
+                // Keep a bounded FIFO of server-confirmed sentence ends
+                // independent of the replaceable preview. A newer full
+                // snapshot invalidates any queued prefix it contradicts.
+                // At release, discard backlog and go straight to the latest.
+                while let Ok(prefix) = pending.try_recv() {
+                    if !input.released
+                        && prefix.len() >= LONG_TURN_BYTES
+                        && prefix.len() < input.text.len()
+                        && prefix != last_boundary
+                        && input.text.starts_with(&prefix)
+                        && sentence_end(&prefix)
+                    {
+                        input.text = prefix;
+                        input.preview = false;
+                        revisit_preview = true;
+                        break;
+                    }
+                }
                 // A longer preview can replace a pending confirmation while
                 // we're waiting on the model. Process that boundary first,
                 // then pick up the newest preview without buffering a queue.
-                if adaptive && input.preview && input.text.len() >= LONG_TURN_BYTES {
+                if adaptive
+                    && input.preview
+                    && !input.released
+                    && input.text.len() >= LONG_TURN_BYTES
+                {
                     if let Some(prefix) = input.text.get(..input.confirmed_bytes) {
                         if sentence_end(prefix) && prefix != last_boundary {
                             input.text.truncate(input.confirmed_bytes);
@@ -468,7 +498,20 @@ impl Revision {
                     let long_session = (text.len() >= LONG_TURN_BYTES
                         && turn.len() > SHORT_TAIL_BYTES)
                         || requests >= MAX_EARLY_REQUESTS;
+                    // Spend one remaining request on a matching tail at
+                    // release, overlapping the second pass. Ordinary pauses
+                    // still yield to server-confirmed sentences.
+                    let on_release =
+                        input.released && !release_requested && cache.split(text).is_some();
+                    let early_sentence = !input.preview
+                        && requests < MAX_ADAPTIVE_REQUESTS / 3
+                        && sentence_end(text)
+                        && cache.split(text).is_some()
+                        && (growth >= LONG_TURN_BYTES / 2
+                            || last_request.elapsed() >= LONG_TURN_INTERVAL / 2);
                     if adaptive
+                        && !on_release
+                        && !early_sentence
                         && ((long_session && wait_for_confirmation)
                             || (requests >= MAX_EARLY_REQUESTS
                                 && growth < LONG_TURN_BYTES
@@ -480,6 +523,7 @@ impl Revision {
                         }
                         continue;
                     }
+                    release_requested |= on_release;
                     requests += 1;
                     last_requested_bytes = text.len();
                     last_request = tokio::time::Instant::now();
@@ -535,6 +579,7 @@ impl Revision {
             }
         });
         Some(Self {
+            boundaries,
             input,
             output,
             active,
@@ -542,6 +587,9 @@ impl Revision {
             identity,
             snapshot,
         })
+    }
+    pub fn boundary_sender(&self) -> tokio::sync::mpsc::Sender<String> {
+        self.boundaries.clone()
     }
     pub fn sender(&self) -> watch::Sender<Snapshot> {
         self.input.clone()
@@ -753,6 +801,7 @@ mod tests {
         worker.sender().send_replace(Snapshot {
             text: text.clone(),
             preview: true,
+            released: false,
             confirmed_bytes: prefix.len(),
         });
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -771,6 +820,26 @@ mod tests {
         let messages = server.await.unwrap();
         assert!(!messages[0].contains("带电脑"));
         assert!(messages[1].contains("带电脑"));
+    }
+
+    #[tokio::test]
+    async fn queued_sentences_skip_revised_prefixes_and_keep_compatible_order() {
+        let prefix = "准备发车。".repeat(36);
+        let (mut cfg, server) = mock(vec![&prefix, "注意安全。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let queue = worker.boundary_sender();
+        queue.try_send("计划取消。".repeat(36)).unwrap();
+        queue.try_send(prefix.clone()).unwrap();
+        let text = format!("{prefix}注意安全。");
+        submit(&mut worker, &text, false).await;
+        let out = worker.finish(&cfg, &text).await;
+        assert_eq!(out.result.text, text);
+        let calls = server.await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].contains("取消"));
+        assert!(!calls[0].contains("注意安全"));
+        assert!(calls[1].contains("注意安全"));
     }
 
     #[tokio::test]
@@ -825,6 +894,7 @@ mod tests {
         worker.sender().send_replace(Snapshot {
             text: text.to_owned(),
             preview,
+            released: false,
             confirmed_bytes: 0,
         });
         tokio::time::timeout(Duration::from_secs(3), worker.output.changed())
@@ -983,6 +1053,7 @@ mod tests {
         sender.send_replace(Snapshot {
             text: "明天下午".into(),
             preview: true,
+            released: false,
             confirmed_bytes: 0,
         });
         let (_stalled, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
@@ -993,6 +1064,7 @@ mod tests {
         sender.send_replace(Snapshot {
             text: "明天下午开会".into(),
             preview: true,
+            released: false,
             confirmed_bytes: 0,
         });
         let answer = worker.finish(&cfg, "明天下午开会。").await;
@@ -1009,6 +1081,7 @@ mod tests {
         worker.sender().send_replace(Snapshot {
             text: "下午4点半见".into(),
             preview: true,
+            released: false,
             confirmed_bytes: 0,
         });
         let answer = worker.finish(&cfg, "下午4:30见。").await;
@@ -1120,6 +1193,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_can_revisit_a_deferred_tail_without_waiting_for_the_final() {
+        let mut replies = vec!["开始。"; MAX_EARLY_REQUESTS];
+        replies.push("再见。");
+        let (mut cfg, server) = mock(replies).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let mut text = String::new();
+        for _ in 0..MAX_EARLY_REQUESTS {
+            text.push_str("开始。");
+            submit(&mut worker, &text, false).await;
+        }
+        text.push_str("再见");
+        submit(&mut worker, &text, true).await;
+        assert!(worker.output.borrow().deferred.is_some());
+        worker.sender().send_replace(Snapshot {
+            text: text.clone(),
+            preview: true,
+            released: true,
+            confirmed_bytes: 0,
+        });
+        tokio::time::timeout(Duration::from_secs(3), worker.output.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(worker.output.borrow().reusable(&text).is_some());
+        let answer = worker.finish(&cfg, &text).await;
+        assert_eq!(answer.result.text, format!("{text}。"));
+        assert_eq!(server.await.unwrap().len(), MAX_EARLY_REQUESTS + 1);
+    }
+
+    #[tokio::test]
     async fn long_session_coalesces_short_turns_but_never_defers_finish() {
         let mut answers = vec!["准备好了。"; MAX_EARLY_REQUESTS];
         answers.push("开始。结束。");
@@ -1207,7 +1311,11 @@ mod tests {
         let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
         submit(&mut worker, "嗯，明天开会。", false).await;
         let cache = worker.output.borrow().clone();
-        for changed in ["后天开会。带电脑。", "嗯，明天开会。不对，取消。"] {
+        for changed in [
+            "后天开会。带电脑。",
+            "嗯，明天开会。不对，取消。",
+            "嗯，明天开会。嗯，不对，改成后天。",
+        ] {
             let result = cache.timed_out(changed);
             assert_eq!(result.result.text, changed);
             assert!(!result.result.model_applied);

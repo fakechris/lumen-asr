@@ -2404,6 +2404,9 @@ function SettingsPanel({
   const [asrAppId, setAsrAppId] = useState("");
   const [asrModels, setAsrModels] = useState<AsrModelStatus | null>(null);
   const [asrCustomPath, setAsrCustomPath] = useState("");
+  const [appRules, setAppRules] = useState<[string, string][]>([]);
+  const [diskCapture, setDiskCapture] = useState(false);
+  const [selectionRewrite, setSelectionRewrite] = useState(false);
   const [cleanup, setCleanup] = useState("medium");
   const cleanupDrafts = useRef<Record<string, string>>({});
   const [style, setStyle] = useState("neutral");
@@ -2596,6 +2599,9 @@ function SettingsPanel({
         setProfileName(c.profileName || "");
         setLiveModels(null);
         setTimeoutSecs(c.timeoutSecs);
+        setAppRules(Object.entries(c.appCleanup || {}));
+        setSelectionRewrite(!!c.selectionRewrite);
+        setDiskCapture(!!c.diskCapture);
         setCleanup(c.cleanup || "medium");
         setStyle(c.style || "neutral");
         setCasing(c.casing || "sentence");
@@ -2723,7 +2729,14 @@ function SettingsPanel({
     onBusy(true);
     onError(null);
     try {
+      const rules = Object.fromEntries(appRules.map(([key, level]) => [key.trim(), level]));
+      if (Object.keys(rules).length !== appRules.length || Object.keys(rules).includes("")) {
+        throw new Error("请填写应用名称或 Bundle ID，并移除重复规则");
+      }
       const input: Parameters<typeof api.saveCorrectorConfig>[0] = {
+        appCleanup: rules,
+        selectionRewrite,
+        diskCapture,
         enabled,
         useCapturedContext,
         provider,
@@ -4469,6 +4482,35 @@ function SettingsPanel({
             {cleanup === "medium" && "默认：理顺语序、轻度删冗余，不增删事实。"}
             {cleanup === "strong" && "更积极改写可读性；仍禁止回答问题或编造内容。"}
           </p>
+          <details>
+            <summary>按应用设置整理强度（{appRules.length}）</summary>
+            <p className="muted-text">按录音开始时的应用精确匹配，Bundle ID 优先。其他应用沿用上方设置。</p>
+            {appRules.map(([name, level], index) => (
+              <div className="form-row" key={index}>
+                <input className="input" aria-label="应用名称或 Bundle ID" placeholder="应用名称或 Bundle ID" disabled={busy} value={name}
+                  onChange={e => setAppRules(appRules.map((r, i) => i === index ? [e.target.value, level] : r))} />
+                <select className="input" aria-label="应用整理强度" value={level} disabled={busy}
+                  onChange={e => setAppRules(appRules.map((r, i) => i === index ? [name, e.target.value] : r))}>
+                  <option value="none">无</option><option value="light">轻</option>
+                  <option value="medium">中</option><option value="strong">强</option>
+                </select>
+                <button type="button" disabled={busy} onClick={() => setAppRules(appRules.filter((_, i) => i !== index))}>移除</button>
+              </div>
+            ))}
+            <button type="button" disabled={busy || appRules.length >= 100} onClick={() => setAppRules([...appRules, ["", "light"]])}>添加应用</button>
+          </details>
+          <div className="muted-text">
+            <label><input type="checkbox" checked={diskCapture} disabled={busy}
+              onChange={e => setDiskCapture(e.target.checked)} /> 长录音使用临时文件</label>
+            <p>实时听写期间将录音写入本机临时文件，结束或取消后清理。需预留磁盘空间。使用 Silero 语音检测时仍在内存中录音。</p>
+          </div>
+          {navigator.platform.startsWith("Mac") && (
+            <div className="muted-text">
+              <label><input type="checkbox" checked={selectionRewrite} disabled={busy}
+                onChange={e => setSelectionRewrite(e.target.checked)} /> 允许语音改写选区</label>
+              <p>选中文字后说“改写选区，语气正式一些”。仅在明确说出命令后将选中文字交给当前校对模型，云模型会收到选区内容。成功时替换原选区，结果遵循历史保存设置。仅支持开启自动粘贴的可读短文本框。</p>
+            </div>
+          )}
           <div className="cleanup-example muted-text">
             例：嗯我们那个还约咖啡吗我觉得可能要早点出门因为会堵车
             <br />→ 轻：去「嗯/那个」+ 标点 · 中：更顺 · 强：压成更短几句

@@ -66,6 +66,9 @@ impl Default for InsertPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InsertOutcome {
     pub strategy: InsertStrategy,
+    /// Exact observed replacement and caret, not merely posted input.
+    #[serde(default)]
+    pub confirmed: bool,
     pub restored_clipboard: bool,
     /// The paste verifiably did not reach the focused field; the text was
     /// left on the clipboard instead (`strategy` is then `CopyOnly`).
@@ -73,10 +76,23 @@ pub struct InsertOutcome {
     pub paste_not_landed: bool,
 }
 
+#[derive(Default)]
+pub struct PasteReceipt {
+    pub confirmed: bool,
+    pub restored: bool,
+}
+
 /// Platform-specific insert primitives.
 #[async_trait]
 pub trait TextInjectorBackend: Send + Sync {
     async fn paste_with_restore(&self, text: &str, preserve: bool) -> Result<(), InjectError>;
+    async fn paste_receipt(&self, text: &str, preserve: bool) -> Result<PasteReceipt, InjectError> {
+        self.paste_with_restore(text, preserve).await?;
+        Ok(PasteReceipt {
+            confirmed: false,
+            restored: preserve,
+        })
+    }
     async fn ax_insert(&self, text: &str) -> Result<(), InjectError>;
     async fn type_unicode(&self, text: &str) -> Result<(), InjectError>;
     async fn copy_only(&self, text: &str) -> Result<(), InjectError>;
@@ -101,6 +117,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
         if text.is_empty() {
             return Ok(InsertOutcome {
                 strategy: InsertStrategy::None,
+                confirmed: false,
                 restored_clipboard: false,
                 paste_not_landed: false,
             });
@@ -111,6 +128,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
                 self.backend.copy_only(text).await?;
                 Ok(InsertOutcome {
                     strategy: InsertStrategy::CopyOnly,
+                    confirmed: false,
                     restored_clipboard: false,
                     paste_not_landed: false,
                 })
@@ -124,6 +142,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
         match result {
             Err(InjectError::SecureField) => Ok(InsertOutcome {
                 strategy: InsertStrategy::None,
+                confirmed: false,
                 restored_clipboard: false,
                 paste_not_landed: false,
             }),
@@ -174,18 +193,20 @@ impl<B: TextInjectorBackend> TextInjector<B> {
     async fn try_paste(&self, text: &str) -> Result<InsertOutcome, InjectError> {
         match self
             .backend
-            .paste_with_restore(text, self.policy.preserve_clipboard)
+            .paste_receipt(text, self.policy.preserve_clipboard)
             .await
         {
-            Ok(()) => Ok(InsertOutcome {
+            Ok(receipt) => Ok(InsertOutcome {
                 strategy: InsertStrategy::Paste,
-                restored_clipboard: self.policy.preserve_clipboard,
+                confirmed: receipt.confirmed,
+                restored_clipboard: receipt.restored,
                 paste_not_landed: false,
             }),
             // A newer clipboard write belongs to the user. Neither paste it
             // nor overwrite it through an automatic copy fallback.
             Err(InjectError::ClipboardChanged) => Ok(InsertOutcome {
                 strategy: InsertStrategy::None,
+                confirmed: false,
                 restored_clipboard: false,
                 paste_not_landed: false,
             }),
@@ -193,6 +214,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
                 tracing::warn!(%reason, "paste did not land; text left on the clipboard");
                 Ok(InsertOutcome {
                     strategy: InsertStrategy::CopyOnly,
+                    confirmed: false,
                     restored_clipboard: false,
                     paste_not_landed: true,
                 })
@@ -205,6 +227,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
         self.backend.ax_insert(text).await?;
         Ok(InsertOutcome {
             strategy: InsertStrategy::Ax,
+            confirmed: false,
             restored_clipboard: false,
             paste_not_landed: false,
         })
@@ -214,6 +237,7 @@ impl<B: TextInjectorBackend> TextInjector<B> {
         self.backend.type_unicode(text).await?;
         Ok(InsertOutcome {
             strategy: InsertStrategy::Type,
+            confirmed: false,
             restored_clipboard: false,
             paste_not_landed: false,
         })

@@ -575,6 +575,9 @@ pub struct OutputConfig {
     /// Qwen-specific cleanup. Kept separate so switching ASR does not overwrite
     /// the user's lower-resource SenseVoice pipeline.
     pub qwen_cleanup: String,
+    pub app_cleanup: std::collections::BTreeMap<String, String>,
+    pub selection_rewrite: bool,
+    pub disk_capture: bool,
     /// formal | neutral | casual | very_casual
     pub style: String,
     /// preserve | sentence | lower
@@ -592,6 +595,9 @@ pub struct OutputConfig {
 struct OutputConfigWire {
     cleanup: Option<String>,
     qwen_cleanup: Option<String>,
+    app_cleanup: std::collections::BTreeMap<String, String>,
+    selection_rewrite: bool,
+    disk_capture: bool,
     style: Option<String>,
     casing: Option<String>,
     punctuation: Option<String>,
@@ -618,6 +624,9 @@ impl<'de> Deserialize<'de> for OutputConfig {
             // No prior choice exists, so retain the new-profile default (`light`).
             (None, None) => {}
         }
+        output.app_cleanup = wire.app_cleanup;
+        output.selection_rewrite = wire.selection_rewrite;
+        output.disk_capture = wire.disk_capture;
         if let Some(value) = wire.style {
             output.style = value;
         }
@@ -645,6 +654,9 @@ impl Default for OutputConfig {
         Self {
             cleanup: "medium".into(),
             qwen_cleanup: "light".into(),
+            app_cleanup: Default::default(),
+            selection_rewrite: false,
+            disk_capture: false,
             style: "neutral".into(),
             casing: "sentence".into(),
             punctuation: "standard".into(),

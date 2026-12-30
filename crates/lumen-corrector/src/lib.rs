@@ -529,6 +529,7 @@ pub fn validate_context_integrity(
 ) -> Result<(), CorrectorFallbackReason> {
     const MAX_CONTENT_CHARS: usize = 4_096;
 
+    validate_dictation_facts(input, output)?;
     if !preserves_protected_tokens(input, output) {
         return Err(CorrectorFallbackReason::ContextProtectedTokenMismatch);
     }
@@ -697,6 +698,7 @@ fn validate_general_integrity(
     }
 
     reject_quoted_payload(input, output_trimmed)?;
+    validate_dictation_facts(input_trimmed, output_trimmed)?;
     Ok(Vec::new())
 }
 
@@ -714,6 +716,116 @@ fn semantic_chars(text: &str) -> Vec<char> {
     text.chars()
         .filter(|value| value.is_alphanumeric())
         .collect()
+}
+
+// A multiset alone cannot distinguish "from 15 to 50" from the reverse.
+// Compare ordered quantities with their signs, scale and adjacent units.
+// Ignore spacing, digit grouping and ordinary Chinese grammatical numerals.
+fn quantities(text: &str) -> Vec<String> {
+    let chars: Vec<_> = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
+            '％' => '%',
+            '−' => '-',
+            _ => c,
+        })
+        .collect();
+    let mut values = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let mut value = String::new();
+        while let Some(&c) = chars.get(i) {
+            if c.is_ascii_digit() || "十百千万亿".contains(c) {
+                value.push(c);
+            } else if let Some(digit) = spoken_digit(c) {
+                value.push(digit);
+            } else if !value.is_empty()
+                && matches!(c, '.' | ':')
+                && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+            {
+                value.push(c);
+            } else if !value.is_empty()
+                && c == ','
+                && chars
+                    .get(i + 1..i + 4)
+                    .is_some_and(|v| v.iter().all(char::is_ascii_digit))
+                && !chars.get(i + 4).is_some_and(char::is_ascii_digit)
+            {
+                // Numeric grouping separator.
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let previous = start.checked_sub(1).map(|j| chars[j]);
+        let unit = chars
+            .get(i)
+            .filter(|c| "%元角分岁年月日号点时秒天周克米度折倍".contains(**c));
+        if i - start == 1
+            && !chars[start].is_ascii_digit()
+            && unit.is_none()
+            && !matches!(previous, Some('周' | '期' | '第' | '负'))
+        {
+            continue;
+        }
+        if let Some(sign @ ('-' | '+' | '负')) = previous {
+            value.insert(0, sign);
+        }
+        if let Some(unit) = unit {
+            value.push(*unit);
+        }
+        values.push(value);
+    }
+    values
+}
+
+fn validate_dictation_facts(input: &str, output: &str) -> Result<(), CorrectorFallbackReason> {
+    let time_and_sign = |text: &str| {
+        let mut events = Vec::new();
+        for token in ["上午", "下午", "凌晨", "中午", "晚上", "零下", "零上"] {
+            events.extend(text.match_indices(token).map(|(offset, _)| (offset, token)));
+        }
+        events.sort_unstable();
+        events
+            .into_iter()
+            .map(|(_, token)| token)
+            .collect::<Vec<_>>()
+    };
+    if quantities(input) != quantities(output) || time_and_sign(input) != time_and_sign(output) {
+        return Err(CorrectorFallbackReason::ContextProtectedTokenMismatch);
+    }
+    let polarity = |s: &str| {
+        let lower = s.to_lowercase();
+        let mut count = lower.matches(['不', '没', '勿']).count();
+        count += lower
+            .match_indices('别')
+            .filter(|(i, _)| {
+                !lower[..*i].ends_with([
+                    '特', '区', '分', '识', '个', '级', '告', '离', '差', '类', '性',
+                ])
+            })
+            .count();
+        for word in [
+            "never", "not", "cannot", "don't", "can't", "won't", "isn't", "didn't",
+        ] {
+            count += safety_marker_matches(&lower, word).len();
+        }
+        count
+    };
+    let negatives = polarity(input);
+    if negatives != polarity(output)
+        || (negatives > 0 && semantic_safety_markers(input) != semantic_safety_markers(output))
+    {
+        return Err(CorrectorFallbackReason::ContextSafetyMarkerMismatch);
+    }
+    Ok(())
 }
 
 /// Context may correct spelling, but it must not introduce, remove or reverse
@@ -767,6 +879,9 @@ fn semantic_safety_markers(text: &str) -> Vec<&'static str> {
         "polarity:negative",
         &[
             "不要",
+            "先别",
+            "切勿",
+            "never",
             "不能",
             "不允许",
             "do not",
@@ -1392,6 +1507,52 @@ mod tests {
 
         assert!(!result.model_applied);
         assert_eq!(corrector.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cleanup_cannot_reverse_quantities_or_drop_negation() {
+        for (spoken, edited) in [
+            ("从 15 调到 50", "从 50 调到 15"),
+            ("请在周三上午九点到场", "请在周五上午九点到场"),
+            ("提醒我下午三点开会", "提醒我下午四点开会"),
+            ("先别发布这个版本", "先发布这个版本"),
+            ("今天不发，明天发", "今天发，明天发"),
+            ("计划花费 5 万元", "计划花费 5 元"),
+            ("电量还剩 15%", "电量还剩 15"),
+            ("温度是 -5 度", "温度是 5 度"),
+            ("下午 3 点开会", "上午 3 点开会"),
+            ("零下5度", "零上5度"),
+            ("先别删除，再复制", "删除，再先别复制"),
+            ("never send this draft", "send this draft"),
+        ] {
+            assert!(
+                validate_context_integrity(spoken, edited).is_err(),
+                "{spoken}"
+            );
+            assert!(
+                validate_general_integrity(spoken, edited, lumen_prompts::CleanupLevel::Medium)
+                    .is_err(),
+                "{spoken}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_dictation_formatting_is_still_allowed() {
+        for (input, output) in [
+            ("请在周三九点到", "请在周三九点到。"),
+            ("先别发布", "先别发布。"),
+            ("预算是5万元", "预算是 5 万元。"),
+            ("一二三四五X 型号", "123 45X 型号"),
+            ("第五次通过", "第五次通过。"),
+            ("我特别喜欢它", "我特别喜欢它。"),
+        ] {
+            assert!(
+                validate_general_integrity(input, output, lumen_prompts::CleanupLevel::Medium)
+                    .is_ok(),
+                "{input}"
+            );
+        }
     }
 
     #[test]

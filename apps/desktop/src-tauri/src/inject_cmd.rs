@@ -137,6 +137,7 @@ pub async fn insert_with_config(
     if text.is_empty() {
         return Ok(InsertOutcome {
             strategy: InsertStrategy::None,
+            confirmed: false,
             restored_clipboard: false,
             paste_not_landed: false,
         });

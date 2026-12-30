@@ -33,6 +33,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Frontmost app captured when hotkey dictation starts — restored before paste.
 static TARGET: Mutex<Option<FrontmostTarget>> = Mutex::new(None);
+static SELECTION: Mutex<Option<lumen_platform_macos::SelectionTarget>> = Mutex::new(None);
+
+fn rewrite_instruction(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("改写选区")?;
+    let instruction = rest.trim_start_matches(['，', ',', '：', ':', '。', ' ']);
+    (rest != instruction && !instruction.trim().is_empty()).then_some(instruction)
+}
+
 static PANE_TARGET: Mutex<PaneTargetState> = Mutex::new(PaneTargetState {
     generation: 0,
     completed: true,
@@ -450,13 +458,31 @@ async fn prepare_insert(
     (current.and_then(|app| app.name), ready)
 }
 
-fn insertion_outcome_for_strategy(strategy: InsertStrategy) -> InsertionOutcome {
+fn apply_app_cleanup(cfg: &mut crate::config::AppConfig, target: Option<&FrontmostTarget>) {
+    let Some(target) = target else { return };
+    let level = [target.bundle_id.as_ref(), target.name.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|key| cfg.output.app_cleanup.get(key))
+        .cloned();
+    if let Some(level) = level {
+        let _ = cfg
+            .output
+            .set_cleanup_for_asr_provider(&cfg.asr.provider, &level);
+    }
+}
+
+fn insertion_outcome_for_strategy(strategy: InsertStrategy, confirmed: bool) -> InsertionOutcome {
     match strategy {
         InsertStrategy::Paste | InsertStrategy::Ax | InsertStrategy::Type => {
-            InsertionOutcome::Inserted
+            if confirmed {
+                InsertionOutcome::Inserted
+            } else {
+                InsertionOutcome::Sent
+            }
         }
         InsertStrategy::CopyOnly => InsertionOutcome::Copied,
-        InsertStrategy::None => InsertionOutcome::Failed,
+        InsertStrategy::None => InsertionOutcome::Blocked,
     }
 }
 
@@ -477,7 +503,7 @@ fn insert_outcome_notice(outcome: &lumen_inject::InsertOutcome) -> Option<String
         Some("未插入文字，请检查输入框或剪贴板".into())
     } else if outcome.paste_not_landed {
         Some(paste_not_landed_notice())
-    } else if insertion_outcome_for_strategy(outcome.strategy) == InsertionOutcome::Copied {
+    } else if outcome.strategy == InsertStrategy::CopyOnly {
         Some(copied_toast_notice())
     } else {
         None
@@ -919,6 +945,9 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         status.active_ready,
     )?;
     let (target, pane_discovery) = remember_target_app();
+    if let Ok(mut slot) = SELECTION.lock() {
+        *slot = None;
+    }
     let hint = target.as_ref().map(|target| TargetHint {
         app_name: target.name.clone(),
         bundle_id: target.bundle_id.clone(),
@@ -934,12 +963,9 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         .unwrap_or_else(|e| e.into_inner())
         .audio
         .clone();
-    state
-        .audio
-        .set_device(crate::input_device::effective_input_device(
-            &audio_config,
-            "dictation",
-        ));
+    let device = crate::input_device::effective_input_device(&audio_config, "dictation");
+    let realtime = state.realtime.lock().is_some();
+    let spool = realtime && state.config.lock().is_ok_and(|cfg| cfg.output.disk_capture);
     let guard = if audio_config.duck_output {
         match lumen_platform_macos::AudioDuckingGuard::acquire(audio_config.duck_volume) {
             Ok(guard) => Some(guard),
@@ -951,7 +977,7 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
     } else {
         None
     };
-    state.audio.start().map_err(|error| {
+    state.audio.begin(device, spool).map_err(|error| {
         // Both workers are created before capture starts.
         abort_realtime(state);
         cancel_pane_target_discovery();
@@ -959,6 +985,20 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         error.to_string()
     })?;
     *ducking = guard;
+    let reserve = state.config.lock().is_ok_and(|cfg| {
+        cfg.output.selection_rewrite
+            && cfg.inject.auto_insert
+            && matches!(cfg.inject.mode.as_str(), "auto" | "paste")
+    });
+    if reserve && matches!(peek_ui_intent(), IntentSpec::Default) {
+        let selection = target
+            .as_ref()
+            .and_then(|t| t.process_id)
+            .and_then(lumen_platform_macos::SelectionTarget::capture);
+        if let Ok(mut slot) = SELECTION.lock() {
+            *slot = selection;
+        }
+    }
     crate::permissions_cmd::mark_microphone_capture_started();
     // Notify the capture arbiter that a dictation is now live (CaptureMode::
     // Dictation). Recording is already running here, so this is a state-only
@@ -1138,6 +1178,7 @@ pub async fn stop_and_transcribe_inner(
             .clear_pending("dictation_ended_before_observed_insertion");
         cancel_pane_target_discovery();
     };
+    let selection = SELECTION.lock().ok().and_then(|mut slot| slot.take());
     let active_context = state.context.take_active();
     let target = TARGET.lock().ok().and_then(|guard| guard.clone());
     let mut rec = SessionRecord::new();
@@ -1153,7 +1194,7 @@ pub async fn stop_and_transcribe_inner(
         tracing::warn!("engine lock poisoned before capture stop; recovering snapshot");
         poisoned.into_inner()
     });
-    let cfg = state
+    let mut cfg = state
         .config
         .lock()
         .unwrap_or_else(|poisoned| {
@@ -1161,6 +1202,7 @@ pub async fn stop_and_transcribe_inner(
             poisoned.into_inner()
         })
         .clone();
+    apply_app_cleanup(&mut cfg, target.as_ref());
     let asr_cfg = cfg.asr.clone();
     let asr_engine_str = if asr_cfg.provider.starts_with("local") {
         engine_kind.as_str().to_string()
@@ -1183,7 +1225,7 @@ pub async fn stop_and_transcribe_inner(
             .dictation_ducking
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let result = state.audio.stop();
+        let result = state.audio.finish();
         drop(ducking.take());
         state.capture.end_dictation();
         result
@@ -1198,7 +1240,7 @@ pub async fn stop_and_transcribe_inner(
         corrector_projection: captured_context,
         late_archive: mut late_context_archive,
     } = attach_frozen_context(state, active_context.as_ref(), &mut attempt).await;
-    let mut capture = match capture_result {
+    let (mut capture, recorded_samples) = match capture_result {
         Ok(capture) => capture,
         Err(error) => {
             abort_realtime(state);
@@ -1219,7 +1261,7 @@ pub async fn stop_and_transcribe_inner(
             return Err(error);
         }
     };
-    let recorded_samples = capture.samples.len();
+
     // VAD: drop the silent tail so ASR does not scan dead air (300ms padding
     // kept so the last syllable is never clipped).
     if cfg.vad.enabled && cfg.vad.trim_trailing {
@@ -1295,7 +1337,11 @@ pub async fn stop_and_transcribe_inner(
     }
 
     let preprocess_started = Instant::now();
-    let samples_16k = prepare_for_asr(&capture.samples, capture.sample_rate);
+    let samples_16k = if capture.sample_rate == 16_000 {
+        std::mem::take(&mut capture.samples)
+    } else {
+        prepare_for_asr(&capture.samples, capture.sample_rate)
+    };
     drop(capture);
     attempt.pipeline_metrics.preprocess_ms = elapsed_ms(preprocess_started);
     let (rms, peak) = session_debug::audio_stats(&samples_16k);
@@ -1407,7 +1453,59 @@ pub async fn stop_and_transcribe_inner(
         "ASR result"
     );
 
-    let correction = if let Some(worker) =
+    let requested_rewrite = cfg.output.selection_rewrite
+        && matches!(intent, IntentSpec::Default)
+        && asr_text.trim_start().starts_with("改写选区");
+    let rewrite = requested_rewrite
+        .then(|| rewrite_instruction(&asr_text))
+        .flatten();
+    let correction = if let Some(instruction) = rewrite {
+        drop(revision);
+        clear_unconsumed_edit_target();
+        let selected = selection
+            .as_ref()
+            .and_then(|s| s.current_text())
+            .filter(|_| {
+                cfg.inject.auto_insert && matches!(cfg.inject.mode.as_str(), "auto" | "paste")
+            });
+        if let Some(source) = selected {
+            let mut local = cfg.clone();
+            local.output.custom_enabled = true;
+            local.output.custom_instruction = instruction.to_owned();
+            local.corrector.use_captured_context = false;
+            let start = Instant::now();
+            let run = crate::corrector_svc::run_identity(&local, IntentSpec::Default);
+            let mut answer = crate::corrector_svc::run_correct_with_intent_and_context(
+                &local,
+                source,
+                &[],
+                IntentSpec::Default,
+                None,
+            )
+            .await;
+            if !answer.result.model_applied {
+                answer.result.text.clone_from(&asr_text);
+                answer.result.discarded_text = None;
+            }
+            attempt.pipeline_metrics.corrector_ms = elapsed_ms(start);
+            crate::pipeline_attempt::record_correction(&mut attempt, &run, answer)
+        } else {
+            CorrectionStageOutput {
+                text: asr_text.clone(),
+                engine: "none".into(),
+                model_applied: false,
+                fallback_reason: None,
+            }
+        }
+    } else if requested_rewrite {
+        clear_unconsumed_edit_target();
+        CorrectionStageOutput {
+            text: asr_text.clone(),
+            engine: "none".into(),
+            model_applied: false,
+            fallback_reason: None,
+        }
+    } else if let Some(worker) =
         revision.filter(|r| r.matches(&cfg, &intent) && !enhanced_text.trim().is_empty())
     {
         let start = Instant::now();
@@ -1480,7 +1578,8 @@ pub async fn stop_and_transcribe_inner(
 
     // Discovery started with recording. Join it before insertion so the
     // post-insert anchor itself is never delayed by provider probing.
-    let mut pane_target = if cfg.inject.auto_insert
+    let mut pane_target = if !requested_rewrite
+        && cfg.inject.auto_insert
         && !corrected_text.is_empty()
         && cfg.learning.post_paste_capture
     {
@@ -1500,7 +1599,31 @@ pub async fn stop_and_transcribe_inner(
     let mut insert_notice: Option<String> = None;
     let mut frontmost_before_insert = None;
     let insert_started = Instant::now();
-    if cfg.inject.auto_insert && !corrected_text.is_empty() {
+    if requested_rewrite {
+        let result = selection
+            .filter(|_| correction.model_applied && !corrected_text.is_empty())
+            .map(|s| s.replace(&corrected_text));
+        match result {
+            Some(Ok(receipt)) => {
+                insert_strategy = InsertStrategy::Paste;
+                insertion_outcome =
+                    insertion_outcome_for_strategy(insert_strategy, receipt.confirmed);
+                did_insert = receipt.confirmed;
+                if !did_insert {
+                    insert_notice = Some("已发送改写，请检查选区".into());
+                }
+            }
+            Some(Err(lumen_inject::InjectError::NotLanded(_))) => {
+                insert_strategy = InsertStrategy::CopyOnly;
+                insertion_outcome = InsertionOutcome::Copied;
+                insert_notice = Some(paste_not_landed_notice());
+            }
+            _ => {
+                insertion_outcome = InsertionOutcome::Blocked;
+                insert_notice = Some("未替换，请检查选区和校对设置".into());
+            }
+        }
+    } else if cfg.inject.auto_insert && !corrected_text.is_empty() {
         #[cfg(target_os = "windows")]
         let insert_available = true;
         #[cfg(target_os = "macos")]
@@ -1558,6 +1681,7 @@ pub async fn stop_and_transcribe_inner(
                     .await
                     .map(|_| lumen_inject::InsertOutcome {
                         strategy: InsertStrategy::CopyOnly,
+                        confirmed: false,
                         restored_clipboard: false,
                         paste_not_landed: false,
                     })
@@ -1588,7 +1712,8 @@ pub async fn stop_and_transcribe_inner(
             match insertion {
                 Ok(out) => {
                     insert_strategy = out.strategy;
-                    insertion_outcome = insertion_outcome_for_strategy(insert_strategy);
+                    insertion_outcome =
+                        insertion_outcome_for_strategy(insert_strategy, out.confirmed);
                     did_insert = insertion_outcome == InsertionOutcome::Inserted;
                     insert_notice = if ready {
                         insert_outcome_notice(&out)
@@ -1658,7 +1783,8 @@ pub async fn stop_and_transcribe_inner(
     attempt
         .pipeline_metrics
         .set_insertion_outcome(insertion_outcome);
-    let watch_post_paste = did_insert && observation_started;
+    let watch_post_paste =
+        (did_insert || insertion_outcome == InsertionOutcome::Sent) && observation_started;
     attempt.inserted = did_insert.then(|| corrected_text.clone());
     attempt.status = AttemptStatus::Completed;
     attempt.pipeline_metrics.total_ms = elapsed_ms(pipeline_started);
@@ -2017,6 +2143,9 @@ pub fn cancel_recording(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 pub fn cancel_recording_inner(state: &AppState) -> Result<(), String> {
+    if let Ok(mut slot) = SELECTION.lock() {
+        *slot = None;
+    }
     let mut ducking = state
         .dictation_ducking
         .lock()
@@ -2028,7 +2157,7 @@ pub fn cancel_recording_inner(state: &AppState) -> Result<(), String> {
     cancel_pane_target_discovery();
     abort_realtime(state);
     if state.audio.is_recording() {
-        let _ = state.audio.stop();
+        state.audio.cancel();
     }
     drop(ducking.take());
     // Cancelled dictation still owns the arbiter — release it back to Idle.
@@ -2285,13 +2414,17 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
     }
     let two_pass = provider == "volcengine"
         && asr_cfg.volc_dictation_mode != crate::config::VolcDictationMode::Legacy;
+    let target = TARGET.lock().ok().and_then(|guard| guard.clone());
     let revision = if two_pass {
         state
             .config
             .lock()
             .ok()
             .map(|cfg| cfg.clone())
-            .and_then(|cfg| crate::incremental_revision::Revision::start(cfg, &peek_ui_intent()))
+            .and_then(|mut cfg| {
+                apply_app_cleanup(&mut cfg, target.as_ref());
+                crate::incremental_revision::Revision::start(cfg, &peek_ui_intent())
+            })
     } else {
         None
     };
@@ -2299,6 +2432,7 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
         two_pass,
         preview_on_pause: asr_cfg.volc_dictation_mode == crate::config::VolcDictationMode::Adaptive,
         confirmed: revision.as_ref().map(|r| r.sender()),
+        boundaries: revision.as_ref().map(|r| r.boundary_sender()),
         provider: provider.clone(),
         api_key: asr_cfg.api_key.clone(),
         app_id: asr_cfg.volcengine_app_id.clone(),
@@ -3547,7 +3681,7 @@ mod attempt_metric_tests {
     use super::*;
     use crate::config::AppConfig;
     use crate::AppState;
-    use lumen_asr::{AsrEngineId, AudioCapture, SenseVoiceSherpaAsr, WhisperAsr};
+    use lumen_asr::{AsrEngineId, SenseVoiceSherpaAsr, WhisperAsr};
     use lumen_store::{Store, MAX_ATTEMPT_PAGE_SIZE};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -3583,7 +3717,7 @@ mod attempt_metric_tests {
                 false,
             ),
             store,
-            audio: AudioCapture::new(),
+            audio: crate::dictation_audio::DictationAudio::default(),
             dictation_ducking: Mutex::new(None),
             meeting_recorder: crate::meeting_input::MeetingInput::default(),
             meeting_power_guard: std::sync::Mutex::new(None),
@@ -3629,6 +3763,41 @@ mod attempt_metric_tests {
     }
 
     #[test]
+    fn selection_commands_require_an_explicit_prefix_and_instruction() {
+        assert_eq!(
+            rewrite_instruction("改写选区，正式一些。"),
+            Some("正式一些。")
+        );
+        assert_eq!(rewrite_instruction("改写选区。"), None);
+        assert_eq!(rewrite_instruction("请解释改写选区，正式一些"), None);
+        assert_eq!(rewrite_instruction("改写选区功能"), None);
+    }
+
+    #[test]
+    fn app_cleanup_is_session_local_and_prefers_bundle_id() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.asr.provider = "volcengine".into();
+        cfg.output
+            .app_cleanup
+            .insert("Editor".into(), "light".into());
+        cfg.output
+            .app_cleanup
+            .insert("example.editor".into(), "none".into());
+        let mut target = FrontmostTarget {
+            name: Some("Editor".into()),
+            bundle_id: Some("example.editor".into()),
+            process_id: None,
+        };
+        let mut session = cfg.clone();
+        apply_app_cleanup(&mut session, Some(&target));
+        assert_eq!(session.output.cleanup, "none");
+        target.bundle_id = None;
+        apply_app_cleanup(&mut session, Some(&target));
+        assert_eq!(session.output.cleanup, "light");
+        assert_eq!(cfg.output.cleanup, "medium");
+    }
+
+    #[test]
     fn insertion_strategies_map_to_distinct_metric_outcomes() {
         for strategy in [
             InsertStrategy::Paste,
@@ -3636,17 +3805,21 @@ mod attempt_metric_tests {
             InsertStrategy::Type,
         ] {
             assert_eq!(
-                insertion_outcome_for_strategy(strategy),
+                insertion_outcome_for_strategy(strategy, false),
+                InsertionOutcome::Sent
+            );
+            assert_eq!(
+                insertion_outcome_for_strategy(strategy, true),
                 InsertionOutcome::Inserted
             );
         }
         assert_eq!(
-            insertion_outcome_for_strategy(InsertStrategy::CopyOnly),
+            insertion_outcome_for_strategy(InsertStrategy::CopyOnly, false),
             InsertionOutcome::Copied
         );
         assert_eq!(
-            insertion_outcome_for_strategy(InsertStrategy::None),
-            InsertionOutcome::Failed
+            insertion_outcome_for_strategy(InsertStrategy::None, false),
+            InsertionOutcome::Blocked
         );
     }
 
@@ -3654,6 +3827,7 @@ mod attempt_metric_tests {
     fn paste_that_did_not_land_tells_the_user_it_was_copied() {
         let outcome = |strategy, paste_not_landed| lumen_inject::InsertOutcome {
             strategy,
+            confirmed: false,
             restored_clipboard: false,
             paste_not_landed,
         };
@@ -3674,7 +3848,7 @@ mod attempt_metric_tests {
             None
         );
         assert_eq!(
-            insertion_outcome_for_strategy(InsertStrategy::CopyOnly),
+            insertion_outcome_for_strategy(InsertStrategy::CopyOnly, false),
             InsertionOutcome::Copied
         );
     }
@@ -4080,7 +4254,7 @@ mod attempt_metric_tests {
                 false,
             ),
             store,
-            audio: AudioCapture::new(),
+            audio: crate::dictation_audio::DictationAudio::default(),
             dictation_ducking: Mutex::new(None),
             meeting_recorder: crate::meeting_input::MeetingInput::default(),
             meeting_power_guard: std::sync::Mutex::new(None),
