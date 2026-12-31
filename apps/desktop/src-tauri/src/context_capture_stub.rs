@@ -170,7 +170,7 @@ impl ContextRecorder {
         session_id
     }
 
-    pub(crate) fn revision_log(&self) -> crate::incremental_revision::UsageLog {
+    pub(crate) fn revision_log(&self, _use_context: bool) -> crate::incremental_revision::UsageLog {
         Default::default()
     }
 

@@ -95,6 +95,7 @@ pub fn save_learning_config(
         config.learning.persist_edit_evidence_text = previous_persistence;
         return Err(error);
     }
+    state.edit_learning.configure_promotion(&config.learning);
     let result = dto(&config.learning);
     drop(config);
     if let Some(value) = persistence_change {

@@ -13,6 +13,7 @@ use lumen_edit_learning::{
 use lumen_inject::InsertOutcome;
 use lumen_platform_macos::{FrontmostTarget, MacAccessibilitySurfaceAdapter};
 use lumen_store::Store;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
@@ -20,6 +21,7 @@ use uuid::Uuid;
 const ACKNOWLEDGED_FEEDBACK_RETENTION_DAYS: i64 = 30;
 
 pub(crate) struct DesktopEditLearning {
+    threshold: Arc<AtomicU32>,
     engine: Arc<EditLearningEngine>,
     store: Arc<Mutex<Option<Store>>>,
     pending: Mutex<Option<Arc<dyn SurfaceReservation>>>,
@@ -81,7 +83,9 @@ impl DesktopEditLearning {
                 }
             }
         }
+        let threshold = Arc::new(AtomicU32::new(0));
         let repository = Arc::new(DesktopEditLearningRepository {
+            threshold: threshold.clone(),
             store: store.clone(),
         });
         let feedback = Arc::new(TauriFeedbackSink::default());
@@ -94,6 +98,7 @@ impl DesktopEditLearning {
             },
         ));
         Self {
+            threshold,
             engine,
             store,
             pending: Mutex::new(None),
@@ -101,6 +106,16 @@ impl DesktopEditLearning {
         }
     }
 
+    pub fn configure_promotion(&self, cfg: &crate::config::LearningConfig) {
+        self.threshold.store(
+            if cfg.auto_promote {
+                cfg.auto_promote_threshold.max(2)
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
+    }
     pub fn attach_app_handle(&self, app: AppHandle) {
         self.feedback.attach(app);
     }
@@ -199,7 +214,6 @@ impl DesktopEditLearning {
             outcome: Mutex::new(None),
         });
         let pending = self.take_pending();
-        let deferred = pane.is_some();
         let reservation = pane
             .map(|pane| {
                 Arc::new(PaneSurfaceReservation::new(pane, target)) as Arc<dyn SurfaceReservation>
@@ -245,46 +259,29 @@ impl DesktopEditLearning {
             attempt_id,
             text: text.to_owned(),
         };
-        let result = if deferred {
-            let engine = self.engine.clone();
-            let hint = target_hint(target);
-            let failed = observed.clone();
-            self.engine
-                .insert_deferred(reservation, executor.clone(), observed, move |error| {
-                    engine.report_observation_failure(
-                        failed,
-                        &hint,
-                        observation_failure_reason(&error),
-                    );
-                })
-                .await
-                .map(|_| None)
-        } else {
-            self.engine
-                .insert(reservation, executor.clone(), observed)
-                .await
-                .map(Some)
-        };
+        let engine = self.engine.clone();
+        let hint = target_hint(target);
+        let failed = observed.clone();
+        let result = self
+            .engine
+            .insert_deferred(reservation, executor.clone(), observed, move |error| {
+                engine.report_observation_failure(
+                    failed,
+                    &hint,
+                    observation_failure_reason(&error),
+                );
+            })
+            .await;
         let insertion = executor
             .outcome
             .lock()
             .map_err(|_| "edit-learning insertion outcome lock poisoned".to_owned())?
             .clone();
         match result {
-            Ok(receipt) => {
+            Ok(()) => {
                 let (insertion, window) = insertion.ok_or_else(|| {
                     "edit-learning engine completed without insertion outcome".to_owned()
                 })?;
-                if let Some(receipt) = receipt {
-                    tracing::info!(
-                        edit_session_id = %receipt.edit_session_id,
-                        dictation_session_id = %dictation_session_id,
-                        attempt_id = %attempt_id,
-                        surface_key_hash = %receipt.surface_key_hash,
-                        insertion_strategy = %receipt.insertion_strategy,
-                        "observed insertion registered"
-                    );
-                }
                 Ok(DesktopObservedInsertionOutcome {
                     window: Some(window),
                     insertion,
@@ -475,6 +472,7 @@ impl SurfaceReservation for PaneSurfaceReservation {
 }
 
 struct DesktopEditLearningRepository {
+    threshold: Arc<AtomicU32>,
     store: Arc<Mutex<Option<Store>>>,
 }
 
@@ -524,9 +522,11 @@ impl EditLearningRepository for DesktopEditLearningRepository {
     fn save_proposals_with_feedback(
         &self,
         records: &[LearningProposalRecord],
-        notice: &FeedbackNotice,
+        notice: &mut FeedbackNotice,
     ) -> Result<(), RepositoryError> {
-        self.with_store(|store| store.save_edit_learning_proposals_with_feedback(records, notice))
+        self.with_store(|store| {
+            store.save_review_batch(records, notice, self.threshold.load(Ordering::Acquire))
+        })
     }
 
     fn save_observation_failure_with_feedback(
@@ -640,6 +640,20 @@ pub fn acknowledge_edit_learning_feedback(
     store
         .acknowledge_edit_learning_feedback(notice_id)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn edit_learning_inbox(
+    state: State<'_, AppState>,
+) -> Result<lumen_store::LearningInbox, String> {
+    state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_owned())?
+        .as_ref()
+        .ok_or_else(|| "database unavailable".to_owned())?
+        .edit_learning_inbox()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

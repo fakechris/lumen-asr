@@ -701,6 +701,7 @@ pub fn run() {
         app_config.learning.persist_edit_evidence_text,
     );
 
+    edit_learning.configure_promotion(&app_config.learning);
     let initial_engine = dictation::engine_kind_for_provider(&app_config.asr.provider)
         .unwrap_or(EngineKind::SenseVoice);
     // Backward compatible: an explicit, valid config override wins; otherwise the
@@ -920,6 +921,7 @@ pub fn run() {
             edit_learning_runtime::get_edit_learning_observability,
             edit_learning_runtime::list_edit_learning_feedback,
             edit_learning_runtime::acknowledge_edit_learning_feedback,
+            edit_learning_runtime::edit_learning_inbox,
             edit_learning_runtime::list_edit_learning_proposals,
             edit_learning_runtime::decide_edit_learning_proposal,
             onboard::get_onboarding_state,

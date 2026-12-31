@@ -356,35 +356,6 @@ export default function App() {
     }
   }, []);
 
-  const loadEditLearningCandidates = useCallback(
-    async (feedback: EditLearningFeedback, guard?: () => boolean) => {
-      const proposals = await api.listEditLearningProposals(
-        feedback.edit_session_id,
-      );
-      // A newer banner may have superseded this feedback while the proposals
-      // were loading — never let a stale request overwrite its candidates.
-      if (guard && !guard()) return;
-      const nextCandidates = proposals
-        .filter(
-          (proposal) =>
-            proposal.status === "proposed" &&
-            feedback.proposal_ids.includes(proposal.id),
-        )
-        .map(candidateFromLearningProposal)
-        .filter((candidate): candidate is LearnCandidate => candidate !== null);
-      const replacement = nextCandidates.find(
-        (candidate) => candidate.kind === "replacement",
-      );
-      const term = nextCandidates.find((candidate) => candidate.kind === "term");
-      setLearnBefore(replacement?.from_text ?? "");
-      setLearnAfter(replacement?.to_text ?? term?.term ?? "");
-      setCandidates(nextCandidates);
-      setSessionLearn(null);
-      setEditFeedbackRevision((value) => value + 1);
-    },
-    [],
-  );
-
   // Dismiss a feedback banner and acknowledge it in the outbox so it does
   // not resurface on the next launch. Used by the 关闭 button, the
   // auto-dismiss timer, and single-banner supersede.
@@ -423,25 +394,12 @@ export default function App() {
           }, EDIT_LEARNING_NOTICE_TTL_MS),
         );
       }
-      try {
-        if (feedback.proposal_ids.length) {
-          await loadEditLearningCandidates(
-            feedback,
-            () => editLearningNoticesRef.current[0]?.id === feedback.id,
-          );
-        } else {
-          setEditFeedbackRevision((value) => value + 1);
-        }
-        if (disposed) return;
-        void api
-          .getEditLearningObservability()
-          .then((snapshot) => {
-            if (!disposed) setEditLearningObservability(snapshot);
-          })
-          .catch(() => undefined);
-      } catch (reason) {
-        if (!disposed) setError(String(reason));
-      }
+      // The inbox reloads independently. A background notice must never
+      // overwrite the user's manual review draft.
+      setEditFeedbackRevision((value) => value + 1);
+      void api.getEditLearningObservability().then((snapshot) => {
+        if (!disposed) setEditLearningObservability(snapshot);
+      }).catch(() => undefined);
     };
     listen<EditLearningFeedback>("edit-learning-feedback", (event) => {
       void showFeedback(event.payload);
@@ -462,7 +420,7 @@ export default function App() {
       dismissTimers.forEach((timer) => window.clearTimeout(timer));
       un?.();
     };
-  }, [loadEditLearningCandidates, dismissEditLearningNotice]);
+  }, [dismissEditLearningNotice]);
 
   useEffect(() => {
     let un: (() => void) | undefined;
@@ -1108,9 +1066,7 @@ export default function App() {
                   type="button"
                   className="linkish"
                   onClick={() => {
-                    void loadEditLearningCandidates(feedback)
-                      .then(() => setTab("learn"))
-                      .catch((reason) => setError(String(reason)));
+                    setTab("learn");
                   }}
                 >
                   查看候选
@@ -1386,6 +1342,7 @@ export default function App() {
 
             {tab === "learn" && (
               <LearnPanel
+                revision={editFeedbackRevision}
                 before={learnBefore}
                 after={learnAfter}
                 candidates={candidates}
@@ -1415,12 +1372,13 @@ export default function App() {
                       term: c.term ?? undefined,
                       fromText: c.from_text ?? undefined,
                       toText: c.to_text ?? undefined,
-                      sessionId: sessionLearn?.sessionId,
+                      sessionId: c.proposal_id ? undefined : sessionLearn?.sessionId,
                       beforeText: learnBefore,
                       afterText: learnAfter,
                       proposalId: c.proposal_id,
                     });
-                    setCandidates((prev) =>
+                    setEditFeedbackRevision((value) => value + 1);
+                    if (!c.proposal_id) setCandidates((prev) =>
                       prev.filter(
                         (x) =>
                           !(
@@ -1439,8 +1397,9 @@ export default function App() {
                   run("reject learn", async () => {
                     if (c.proposal_id) {
                       await api.decideEditLearningProposal(c.proposal_id, "rejected");
+                      setEditFeedbackRevision((value) => value + 1);
                     }
-                    setCandidates((prev) =>
+                    if (!c.proposal_id) setCandidates((prev) =>
                       prev.filter((candidate) => candidate !== c),
                     );
                   })
@@ -4604,7 +4563,7 @@ function SettingsPanel({
           </label>
           <p id="captured-context-help" className="muted-text">
             仅发送有长度上限的应用、窗口、选区和光标附近文字；完整上下文仍只在本机加密保存。
-            若当前 Corrector 是云模型，这份精简内容会随本次请求上传。
+            使用云模型时，精简内容会随校对请求上传。实时增量和停顿预修正可能在录音期间多次发送。
           </p>
         </div>
         <div className="cleanup-level-block">
@@ -4967,7 +4926,7 @@ function SettingsPanel({
               disabled={busy}
               onChange={(e) => setAutoPromote(e.target.checked)}
             />{" "}
-            自动晋升（同一替换累计达到阈值）
+            自动晋升（跨应用仅对多次独立听写中重复出现、拼写接近的英文技术名生效，中文需确认）
           </label>
         </div>
         <div className="form-row">
@@ -5514,6 +5473,14 @@ function HistoryPanel({
   const resultAttempt =
     attempts.find((attempt) => attempt.status === "completed" && attempt.corrected != null) ||
     attempts[0];
+  const screenInputs = (resultAttempt?.pipeline_inputs?.stage_usages ?? []).filter(
+    usage => usage.stage === "corrector" && usage.sources.some(source =>
+      ["target", "editor_ax", "browser", "visible_text", "captured_context"].includes(source))
+  );
+  const screenSent = screenInputs.filter(usage => usage.sent);
+  const contextLabels = [
+    ["target", "应用窗口"], ["editor_ax", "编辑器"], ["browser", "浏览器"], ["visible_text", "可见文字"],
+  ].filter(([key]) => screenSent.some(usage => usage.sources.includes(key))).map(([, label]) => label);
   const correctorFallback = resultAttempt?.pipeline_metrics.corrector_fallback === true;
   const correctorFallbackReason = correctorFallback
     ? resultAttempt?.pipeline_metrics.stage_issues.find(
@@ -5719,6 +5686,15 @@ function HistoryPanel({
               </div>
             </header>
 
+            {resultAttempt && (
+              <p className="muted-text">
+                校对上下文 · {screenSent.length
+                  ? `已发送 ${screenSent.length} 次 · ${contextLabels.join("、") || "精简上下文"}`
+                  : screenInputs.some(usage => usage.not_used_reason?.includes("persistence_failed"))
+                    ? "未发送，加密记录失败"
+                    : "未记录发送"}
+              </p>
+            )}
             {correctorFallback && (
               <div className="history-corrector-fallback" role="status">
                 <strong>本次 AI 修订未采用</strong>
@@ -6022,6 +5998,7 @@ function DictionaryPanel({
 }
 
 function LearnPanel({
+  revision,
   before,
   after,
   candidates,
@@ -6033,6 +6010,7 @@ function LearnPanel({
   onConfirm,
   onReject,
 }: {
+  revision: number;
   before: string;
   after: string;
   candidates: LearnCandidate[];
@@ -6044,11 +6022,49 @@ function LearnPanel({
   onConfirm: (c: LearnCandidate) => void;
   onReject: (c: LearnCandidate) => void;
 }) {
+  const [inbox, setInbox] = useState<Awaited<ReturnType<typeof api.editLearningInbox>>>();
+  const [failed, setFailed] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [limit, setLimit] = useState(10);
+  useEffect(() => {
+    let active = true;
+    void api.editLearningInbox().then((data) => {
+      if (active) { setInbox(data); setFailed(false); }
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [revision, reload]);
+  const pending = (inbox?.items ?? []).map(candidateFromLearningProposal)
+    .filter((candidate): candidate is LearnCandidate => candidate !== null);
+  const manual = candidates.filter(c => !c.proposal_id);
   return (
     <section className="card">
+      <h2>待确认的编辑 {inbox ? "· " + inbox.pending : ""}</h2>
+      {inbox && <p className="muted-text">
+        最近 {inbox.attempts} 次追踪中，成功定位 {inbox.tracked} 次，观察到修改 {inbox.edited} 次，生成建议 {inbox.suggested} 次。
+        累计采纳 {inbox.confirmed} 条，忽略 {inbox.rejected} 条。
+      </p>}
+      {failed && <p role="alert">读取待确认建议失败，请刷新。</p>}
+      {inbox && !pending.length && !failed && <p>暂无待确认建议。</p>}
+      <ul className="list">
+        {pending.slice(0, limit).map(c => (
+          <li key={c.proposal_id} className="candidate">
+            <div style={{ overflowWrap: "anywhere", flex: 1 }}>
+              <span className="chip">{c.kind === "term" ? "热词" : "替换"}</span>{" "}
+              {c.kind === "term" ? c.term : <>{c.from_text} → {c.to_text}</>}
+            </div>
+            <button className="btn small" disabled={busy} onClick={() => onConfirm(c)}>加入词典</button>
+            <button className="btn small ghost" disabled={busy} onClick={() => onReject(c)}>忽略</button>
+          </li>
+        ))}
+      </ul>
+      <div className="actions">
+        {pending.length > limit && <button className="btn small ghost" onClick={() => setLimit(n => n + 20)}>显示更多</button>}
+        <button className="btn small ghost" onClick={() => setReload(n => n + 1)}>刷新</button>
+      </div>
+      <p className="muted-text">通知关闭后建议仍保留。每次读取最近 200 条，处理后自动补齐。忽略后 90 天内不再推荐相同修改。</p>
       <h2>从编辑生成候选</h2>
       <p className="muted-text">
-        只建议短词/短语级改动；确认后写入词典。可开「自动晋升」：同一替换出现 N 次后自动入库。
+        手动对比修改前后的短词或短语。确认候选后会写入词典。
         {sessionId ? (
           <>
             {" "}
@@ -6089,11 +6105,11 @@ function LearnPanel({
         </button>
       </div>
 
-      {candidates.length > 0 && (
+      {manual.length > 0 && (
         <>
           <h3 className="subhead">候选</h3>
           <ul className="list">
-            {candidates.map((c, i) => (
+            {manual.map((c, i) => (
               <li key={i} className="candidate">
                 <div>
                   <span className="chip">{c.kind}</span>{" "}

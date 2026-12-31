@@ -843,6 +843,15 @@ impl Store {
         records: &[LearningProposalRecord],
         notice: &FeedbackNotice,
     ) -> Result<()> {
+        self.save_review_batch(records, &mut notice.clone(), 0)
+    }
+
+    pub fn save_review_batch(
+        &self,
+        records: &[LearningProposalRecord],
+        notice: &mut FeedbackNotice,
+        threshold: u32,
+    ) -> Result<()> {
         if records.is_empty() {
             anyhow::bail!("cannot enqueue proposal feedback without proposals");
         }
@@ -863,6 +872,68 @@ impl Store {
         let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         acknowledge_replaced_edit_learning_feedback_on(&transaction, notice.edit_session_id)?;
         save_edit_learning_proposals_on(&transaction, records)?;
+        let mut promoted = 0;
+        for row in records {
+            let rejected: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM learning_proposals
+                 WHERE status='rejected' AND kind=?1 AND julianday(decided_at)>julianday('now','-90 days')
+                   AND json_extract(payload_json,'$.term') IS json_extract(?2,'$.term')
+                   AND json_extract(payload_json,'$.fromText') IS json_extract(?2,'$.fromText')
+                   AND json_extract(payload_json,'$.toText') IS json_extract(?2,'$.toText'))",
+                params![row.kind, row.payload_json],
+                |r| r.get(0),
+            )?;
+            if rejected {
+                transaction.execute("UPDATE learning_proposals SET status='superseded' WHERE id=?1 AND status='proposed'",[row.id.to_string()])?;
+            } else if let Some((from, to)) = eligible_mapping(row).filter(|_| threshold >= 2) {
+                let (votes, conflict): (u32, bool) = transaction.query_row(
+                    "SELECT count(DISTINCT CASE WHEN p.status='proposed' AND json_extract(p.payload_json,'$.toText')=?2 AND p.confidence>=0.85 THEN e.dictation_session_id END),
+                     count(CASE WHEN p.status='confirmed' OR (p.status='proposed' AND json_extract(p.payload_json,'$.toText')<>?2) THEN 1 END)>0
+                     FROM learning_proposals p JOIN edit_sessions e ON e.id=p.edit_session_id
+                     WHERE p.kind='replacement' AND json_extract(p.payload_json,'$.fromText')=?1",
+                    params![from, to],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if votes < threshold || conflict {
+                    continue;
+                }
+                let existing: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dictionary_entries
+                     WHERE from_text=?1 COLLATE NOCASE OR term=?1 COLLATE NOCASE)",
+                    [&from],
+                    |r| r.get(0),
+                )?;
+                if existing {
+                    continue;
+                }
+                let mut entry = DictionaryEntry::replacement(&from, &to);
+                entry.source = DictEntrySource::Learned;
+                entry.hit_count = votes;
+                upsert_dictionary_entry_on(&transaction, &entry)?;
+                transaction.execute("UPDATE learning_proposals SET status=CASE WHEN id=?1 THEN 'confirmed' ELSE 'superseded' END, decided_at=?2
+                    WHERE status='proposed' AND kind='replacement' AND json_extract(payload_json,'$.fromText')=?3 AND json_extract(payload_json,'$.toText')=?4",
+                    params![row.id.to_string(),Utc::now().to_rfc3339(),from,to])?;
+                promoted += 1;
+            } else {
+                continue;
+            }
+            notice.proposal_ids.retain(|id| *id != row.id);
+        }
+        if notice.proposal_ids.len() != records.len() {
+            let pending = notice.proposal_ids.len();
+            if pending == 0 {
+                notice.kind = "edit_recorded".into();
+            }
+            notice.message = match (promoted, pending) {
+                (0, 0) => {
+                    notice.acknowledged_at = Some(Utc::now());
+                    "已跳过此前忽略的建议。".into()
+                }
+                (0, n) => format!("有 {n} 条学习建议待确认。"),
+                (n, 0) => format!("已自动加入 {n} 条替换。"),
+                (n, m) => format!("已自动加入 {n} 条替换，另有 {m} 条待确认。"),
+            };
+        }
         enqueue_edit_learning_feedback_on(&transaction, notice)?;
         transaction.commit()?;
         Ok(())
@@ -1187,6 +1258,28 @@ impl Store {
         )?;
         let rows = statement.query_map([edit_session_id.to_string()], map_learning_proposal)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn edit_learning_inbox(&self) -> Result<LearningInbox> {
+        let mut stmt=self.conn.prepare("SELECT id,edit_session_id,revision_id,kind,payload_json,confidence,risk,status,policy_version,created_at
+            FROM learning_proposals WHERE status='proposed' ORDER BY created_at DESC,id DESC LIMIT 200")?;
+        let items = stmt
+            .query_map([], map_learning_proposal)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (attempts,tracked,edited,suggested)=self.conn.query_row("SELECT count(*),count(CASE WHEN adapter_kind<>'unavailable' THEN 1 END),
+            count(CASE WHEN revision_count>0 THEN 1 END),count(CASE WHEN EXISTS(SELECT 1 FROM learning_proposals p WHERE p.edit_session_id=e.id) THEN 1 END)
+            FROM (SELECT id,adapter_kind,revision_count FROM edit_sessions ORDER BY started_at DESC LIMIT 100) e",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let (pending,confirmed,rejected)=self.conn.query_row("SELECT count(CASE WHEN status='proposed' THEN 1 END),count(CASE WHEN status='confirmed' THEN 1 END),count(CASE WHEN status='rejected' THEN 1 END) FROM learning_proposals",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        Ok(LearningInbox {
+            items,
+            attempts,
+            tracked,
+            edited,
+            suggested,
+            pending,
+            confirmed,
+            rejected,
+        })
     }
 
     pub fn list_pending_edit_learning_feedback(&self, limit: u32) -> Result<Vec<FeedbackNotice>> {
@@ -1890,6 +1983,50 @@ fn upsert_dictionary_entry_on(connection: &Connection, entry: &DictionaryEntry) 
         ],
     )?;
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct LearningInbox {
+    pub items: Vec<LearningProposalRecord>,
+    pub attempts: u64,
+    pub tracked: u64,
+    pub edited: u64,
+    pub suggested: u64,
+    pub pending: u64,
+    pub confirmed: u64,
+    pub rejected: u64,
+}
+
+// Only near-identical technical spellings with an internal capital may
+// become automatic rules. Ambiguous words, numbers and prose stay manual.
+fn eligible_mapping(row: &LearningProposalRecord) -> Option<(String, String)> {
+    if row.kind != "replacement" || row.status != "proposed" || row.confidence < 0.85 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&row.payload_json).ok()?;
+    let (from, to) = (value["fromText"].as_str()?, value["toText"].as_str()?);
+    if !(5..=32).contains(&from.len())
+        || from.len() != to.len()
+        || from == to
+        || !from
+            .bytes()
+            .chain(to.bytes())
+            .all(|c| c.is_ascii_alphabetic())
+        || !to
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+        || !from[..1].eq_ignore_ascii_case(&to[..1])
+        || from
+            .bytes()
+            .zip(to.bytes())
+            .filter(|(a, b)| !a.eq_ignore_ascii_case(b))
+            .count()
+            > 1
+    {
+        return None;
+    }
+    Some((from.into(), to.into()))
 }
 
 fn save_edit_learning_proposals_on(
@@ -4082,6 +4219,106 @@ mod tests {
         assert_eq!(snapshots.len(), 2);
         assert_eq!(snapshots[0].sanitized_hash, "first");
         assert_eq!(snapshots[1].sanitized_hash, "second");
+    }
+
+    #[test]
+    fn pending_learning_survives_notice_ack_and_uses_distinct_dictations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("review.sqlite")).unwrap();
+        let add = |from: &str, to: &str, threshold: u32| {
+            let dictation = SessionRecord::new();
+            store.save_session(&dictation).unwrap();
+            let attempt = store
+                .append_dictation_attempt(DictationAttemptRecord::new(dictation.id))
+                .unwrap();
+            let now = Utc::now();
+            let session = EditSessionRecord {
+                id: Uuid::new_v4(),
+                dictation_session_id: dictation.id,
+                attempt_id: attempt.id,
+                surface_key_hash: "surface".into(),
+                adapter_kind: "test".into(),
+                state: EditSessionState::Observing,
+                target_app_name: Some("Editor".into()),
+                target_bundle_id: Some("test.editor".into()),
+                target_fingerprint_hash: "fingerprint".into(),
+                original_text: "original".into(),
+                original_text_hash: "original-hash".into(),
+                started_at: now,
+                last_seen_at: now,
+                last_edit_at: None,
+                finalized_at: None,
+                end_reason: None,
+                relocation_attempts: 0,
+                revision_count: 0,
+                final_edit_distance: None,
+            };
+            store.create_edit_learning_session(&session).unwrap();
+
+            let first = EditRevisionRecord {
+                id: Uuid::new_v4(),
+                edit_session_id: session.id,
+                ordinal: 1,
+                observed_at: now,
+                trigger: "burst_quiescence".into(),
+                after_text: "first edit".into(),
+                after_text_hash: "first-hash".into(),
+                normalized_edit_distance: 0.5,
+                locator_confidence: 1.0,
+                bounded: true,
+                quiescent: true,
+                final_revision: false,
+            };
+            store.append_edit_learning_revision(&first).unwrap();
+            let proposal = LearningProposalRecord {
+                id: Uuid::new_v4(),
+                edit_session_id: session.id,
+                revision_id: first.id,
+                kind: "replacement".into(),
+                payload_json:
+                    serde_json::json!({"fromText":from,"toText":to,"evidenceRevisionId":first.id})
+                        .to_string(),
+                confidence: 0.86,
+                risk: "confirmation_required".into(),
+                status: "proposed".into(),
+                policy_version: 1,
+                created_at: now,
+            };
+            let mut notice = FeedbackNotice {
+                id: Uuid::new_v4(),
+                edit_session_id: session.id,
+                kind: "learning_candidates_ready".into(),
+                message: "候选已准备".into(),
+                proposal_ids: vec![proposal.id],
+                created_at: now,
+                delivered_at: None,
+                acknowledged_at: None,
+            };
+            let id = proposal.id;
+            store
+                .save_review_batch(&[proposal], &mut notice, threshold)
+                .unwrap();
+            if notice.message == "已跳过此前忽略的建议。" {
+                assert!(notice.acknowledged_at.is_some());
+            } else {
+                store.acknowledge_edit_learning_feedback(notice.id).unwrap();
+            }
+            id
+        };
+        add("OrchadDB", "OrchidDB", 0);
+        assert_eq!(store.edit_learning_inbox().unwrap().items.len(), 1);
+        assert!(store.list_dictionary().unwrap().is_empty());
+        add("OrchadDB", "OrchidDB", 2);
+        assert_eq!(store.edit_learning_inbox().unwrap().pending, 0);
+        assert_eq!(store.list_dictionary().unwrap()[0].hit_count, 2);
+        let id = add("ClondHub", "CloudHub", 2);
+        assert!(store.decide_edit_learning_proposal(id, "rejected").unwrap());
+        add("ClondHub", "CloudHub", 2);
+        assert_eq!(store.edit_learning_inbox().unwrap().pending, 0);
+        add("山谷", "杉谷", 2);
+        add("山谷", "杉谷", 2);
+        assert_eq!(store.list_dictionary().unwrap().len(), 1);
+        assert_eq!(store.edit_learning_inbox().unwrap().pending, 2);
     }
 
     #[test]
