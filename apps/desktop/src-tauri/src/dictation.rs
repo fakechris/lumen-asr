@@ -1758,6 +1758,10 @@ pub async fn stop_and_transcribe_inner(
                     did_insert = insertion_outcome == InsertionOutcome::Inserted;
                     insert_notice = if ready {
                         insert_outcome_notice(&out)
+                    } else if target.is_none() {
+                        Some("开始听写时未识别到输入目标，已复制到剪贴板".into())
+                    } else if frontmost_before_insert.is_none() {
+                        Some("无法确认当前输入目标，已复制到剪贴板".into())
                     } else {
                         Some("目标应用已切换，已复制到剪贴板".into())
                     };
@@ -3987,6 +3991,46 @@ mod attempt_metric_tests {
             assert!(parts.windows(2).all(|w| w[0].end == w[1].start));
             assert!(parts.iter().all(|r| !r.is_empty() && r.len() <= 104_000));
         }
+    }
+
+    #[test]
+    fn shared_name_prefix_is_not_our_app_and_focus_changes_still_block_delivery() {
+        let editor = FrontmostTarget {
+            name: Some("Lumen Notes".into()),
+            bundle_id: Some("example.lumenasr.notes".into()),
+            process_id: Some(std::process::id().wrapping_add(1)),
+        };
+        assert!(!is_self_target(&editor));
+        assert!(target_matches(Some(&editor), Some(&editor)));
+        for changed in [
+            FrontmostTarget {
+                process_id: Some(std::process::id().wrapping_add(2)),
+                ..editor.clone()
+            },
+            FrontmostTarget {
+                process_id: Some(std::process::id()),
+                ..editor.clone()
+            },
+            FrontmostTarget {
+                bundle_id: Some("com.lumenopen.asr".into()),
+                ..editor.clone()
+            },
+            FrontmostTarget {
+                name: Some("Lumen ASR".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(!target_matches(Some(&editor), Some(&changed)));
+        }
+        let name_only = FrontmostTarget {
+            name: editor.name.clone(),
+            ..Default::default()
+        };
+        assert!(target_matches(Some(&name_only), Some(&name_only)));
+        assert!(is_self_target(&FrontmostTarget {
+            name: Some("lumen-asr-desktop".into()),
+            ..Default::default()
+        }));
     }
 
     #[test]

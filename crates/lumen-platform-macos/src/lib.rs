@@ -260,16 +260,22 @@ pub fn activate_app_by_name(name: &str) -> bool {
 }
 
 pub fn is_self_app_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("lumen") || n.contains("lumen-asr") || n.contains("lumen asr")
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "lumen asr" | "lumenasr" | "lumen-asr" | "lumen-asr-desktop"
+    )
 }
 
 pub fn is_self_target(t: &FrontmostTarget) -> bool {
-    t.name.as_deref().map(is_self_app_name).unwrap_or(false)
-        || t.bundle_id
-            .as_deref()
-            .map(|b| b.to_ascii_lowercase().contains("lumenasr"))
-            .unwrap_or(false)
+    // Other apps share our name prefix. Prefer native identity, including
+    // the current process when running without an application bundle.
+    if t.process_id == Some(std::process::id()) {
+        return true;
+    }
+    if let Some(id) = t.bundle_id.as_deref().filter(|id| !id.is_empty()) {
+        return id.eq_ignore_ascii_case("com.lumenopen.asr");
+    }
+    t.name.as_deref().is_some_and(is_self_app_name)
 }
 
 /// Run a closure on the main run-loop thread. AppKit window mutations must

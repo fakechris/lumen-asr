@@ -1,16 +1,15 @@
-## Lumen ASR v0.5.0 — 2026-12-29
+## Lumen ASR v0.5.1 — 2026-12-30
 
-### Dictation
+### Dictation performance
 
-- Choose two-pass recognition or adaptive correction in the Volcengine realtime settings. Adaptive mode uses pauses to start correcting text before you release the hotkey.
-- When a correction times out or changes a protected fact, Lumen can keep verified sentences and use the original transcript for the remaining text.
-- Corrections now check the order of quantities, dates and negations. A short change in the last phrase can reuse a checked result when the earlier text still matches.
-- On macOS, enable selection rewriting and automatic insertion, then choose Auto or Paste. Select text in a short, readable, non-password field and start a dictation instruction with “改写选区，”. Lumen checks the target before pasting and reports when it cannot confirm insertion.
+- Open Performance to compare live transcription, AI correction and text insertion over time. Filter by engine or model and inspect individual sessions. Older sessions may lack detailed timings. Token counts depend on the model provider reporting usage.
+- On macOS, pasting into a supported terminal pane checks its identity before delivery and reads the pane contents in the background afterward. A slow observation no longer holds up completion.
+- Fixed a macOS issue where dictation could fall back to the clipboard in apps with similar names even when focus stayed in place.
 
-### Meetings and settings
+### Navigation
 
-- Resume interrupted meetings, ask questions during a meeting and review generated minutes.
-- Save multiple language model profiles and refresh the models available for each profile.
+- Lumen restores the last tab and defaults to History when no saved tab is available.
+- Reopening the window from the Dock keeps the current tab. If a meeting has finished, use the meeting banner to open it.
 
 ## Desktop installation notes
 

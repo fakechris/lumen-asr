@@ -585,7 +585,7 @@ pub struct AppState {
     pub meeting_detection: meeting_detection::MeetingDetectionService,
     /// Meeting the completion notification last pointed at, so a macOS dock /
     /// notification click (`RunEvent::Reopen`) can navigate the front-end
-    /// back to it. Replaced on every pipeline completion; never cleared.
+    /// back to it. Consumed on the first reopen after completion.
     pub last_finished_meeting: std::sync::Mutex<Option<String>>,
     pub engine: Mutex<EngineKind>,
     pub sensevoice: Mutex<SenseVoiceSherpaAsr>,

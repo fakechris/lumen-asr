@@ -1,3 +1,4 @@
+import { restoreTab, saveTab } from "./lastTab";
 import { PerformancePanel } from "./PerformancePanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -215,7 +216,8 @@ const NAV: { id: TabId; label: string; icon: IconName; title: string; blurb: str
 ];
 
 export default function App() {
-  const [tab, setTab] = useState<TabId>("record");
+  const [tab, setTab] = useState<TabId>(() => restoreTab(NAV, window));
+  useEffect(() => saveTab(tab, window), [tab]);
   const [health, setHealth] = useState<Health | null>(null);
   // Build identity for the version chip (same source as Settings' build line):
   // shows which git build is actually running next to the crate version.
@@ -292,8 +294,7 @@ export default function App() {
     meetingId: string | null;
     displayName: string;
   } | null>(null);
-  // Meeting the library should open programmatically, set when the user
-  // clicks the dock icon / a notification banner (macOS `app-reopened`).
+  const [meetingOffer, setMeetingOffer] = useState<string | null>(null);
   // `{ id, seq }` so repeated clicks on the same meeting still re-open it.
   const [openMeeting, setOpenMeeting] = useState<{ id: string; seq: number } | null>(
     null,
@@ -542,20 +543,17 @@ export default function App() {
     };
   }, []);
 
-  // macOS dock icon / notification-banner click (`RunEvent::Reopen` →
-  // `app-reopened`): go to the meetings tab and open the meeting the
-  // completion notification pointed at, if one was stashed.
+  // A Dock click and a notification activation share the same event.
+  // Keep the current page until the user explicitly opens the meeting.
   useEffect(() => {
-    let un: (() => void) | undefined;
-    listen<{ meetingId: string | null }>("app-reopened", (e) => {
-      setTab("meeting");
-      if (e.payload.meetingId) {
-        setOpenMeeting({ id: e.payload.meetingId, seq: Date.now() });
-      }
-    }).then((fn) => {
-      un = fn;
+    let disposed = false;
+    const subscription = listen<{ meetingId: string | null }>("app-reopened", (e) => {
+      if (!disposed && e.payload.meetingId) setMeetingOffer(e.payload.meetingId);
     });
-    return () => un?.();
+    return () => {
+      disposed = true;
+      void subscription.then((unlisten) => unlisten());
+    };
   }, []);
 
   // Power warnings during a meeting recording: the backend emits
@@ -1070,6 +1068,25 @@ export default function App() {
         </nav>
 
         <div className="content">
+          {meetingOffer && (
+            <div className="banner success" role="status">
+              会议处理完成
+              <button
+                type="button"
+                className="linkish"
+                onClick={() => {
+                  setOpenMeeting({ id: meetingOffer, seq: Date.now() });
+                  setMeetingOffer(null);
+                  setTab("meeting");
+                }}
+              >
+                查看会议
+              </button>
+              <button type="button" className="linkish" onClick={() => setMeetingOffer(null)}>
+                关闭
+              </button>
+            </div>
+          )}
           {editLearningNotices.map((feedback) => (
             <div
               key={feedback.id}
