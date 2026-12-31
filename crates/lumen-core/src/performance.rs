@@ -17,6 +17,8 @@ pub struct DictationTiming {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamTiming {
+    pub local_review_ms: Option<f64>,
+    pub local_review_applied: Option<bool>,
     pub recorded_samples: Option<u64>,
     pub queued_samples: Option<u64>,
     pub peak_buffer_units: Option<u64>,

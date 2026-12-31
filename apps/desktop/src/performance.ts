@@ -22,6 +22,8 @@ export type Sample = {
     text_ready_ms: Reading;
     stream: null | {
       recorded_samples?: Reading;
+      local_review_ms?: Reading;
+      local_review_applied?: boolean | null;
       queued_samples?: Reading;
       peak_buffer_units?: Reading;
       queue_overflow?: boolean | null;

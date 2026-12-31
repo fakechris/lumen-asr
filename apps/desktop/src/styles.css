@@ -4814,3 +4814,9 @@ button.meeting-seg-text.seekable:hover {
 .live-questions form { display: flex; gap: 6px; margin: 6px 0; }
 .live-questions input { flex: 1; min-width: 0; }
 .live-questions blockquote { margin: 4px 12px; }
+
+.speech-tools { display: grid; gap: 12px; margin: 12px 0; }
+.speech-tools fieldset { display: grid; min-width: 0; gap: 8px; margin: 10px 0; border: 1px solid currentColor; border-color: color-mix(in srgb, currentColor 20%, transparent); border-radius: 10px; }
+.speech-tools summary { cursor: pointer; }
+.speech-tools .actions { flex-wrap: wrap; margin-top: 0; }
+.speech-tools .muted-text { margin: 6px 0; }

@@ -576,6 +576,7 @@ pub struct OutputConfig {
     /// the user's lower-resource SenseVoice pipeline.
     pub qwen_cleanup: String,
     pub app_cleanup: std::collections::BTreeMap<String, String>,
+    pub speech_tools: crate::speech_tools::SpeechTools,
     pub selection_rewrite: bool,
     pub disk_capture: bool,
     /// formal | neutral | casual | very_casual
@@ -596,6 +597,7 @@ struct OutputConfigWire {
     cleanup: Option<String>,
     qwen_cleanup: Option<String>,
     app_cleanup: std::collections::BTreeMap<String, String>,
+    speech_tools: crate::speech_tools::SpeechTools,
     selection_rewrite: bool,
     disk_capture: bool,
     style: Option<String>,
@@ -625,6 +627,7 @@ impl<'de> Deserialize<'de> for OutputConfig {
             (None, None) => {}
         }
         output.app_cleanup = wire.app_cleanup;
+        output.speech_tools = wire.speech_tools;
         output.selection_rewrite = wire.selection_rewrite;
         output.disk_capture = wire.disk_capture;
         if let Some(value) = wire.style {
@@ -655,6 +658,7 @@ impl Default for OutputConfig {
             cleanup: "medium".into(),
             qwen_cleanup: "light".into(),
             app_cleanup: Default::default(),
+            speech_tools: Default::default(),
             selection_rewrite: false,
             disk_capture: false,
             style: "neutral".into(),

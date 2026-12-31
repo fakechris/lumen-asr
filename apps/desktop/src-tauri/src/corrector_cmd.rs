@@ -33,6 +33,7 @@ pub struct CorrectorStatus {
     /// qwen | default — identifies which persisted ASR-specific profile is active.
     pub cleanup_profile: String,
     pub app_cleanup: std::collections::BTreeMap<String, String>,
+    pub speech_tools: crate::speech_tools::SpeechTools,
     pub selection_rewrite: bool,
     pub disk_capture: bool,
     pub style: String,
@@ -60,6 +61,7 @@ pub struct CorrectorConfigInput {
     /// qwen | default — reject stale writes if the active ASR profile changed.
     pub cleanup_profile: Option<String>,
     pub app_cleanup: Option<std::collections::BTreeMap<String, String>>,
+    pub speech_tools: Option<crate::speech_tools::SpeechTools>,
     pub selection_rewrite: Option<bool>,
     pub disk_capture: Option<bool>,
     pub style: Option<String>,
@@ -274,6 +276,9 @@ pub fn save_corrector_config(
     if action == "update" && input.cleanup.is_some() {
         validate_cleanup_profile(&guard, input.cleanup_profile.as_deref())?;
     }
+    if let Some(tools) = &input.speech_tools {
+        tools.validate()?;
+    }
     if let Some(rules) = &input.app_cleanup {
         if rules.len() > 100
             || rules.iter().any(|(key, value)| {
@@ -436,6 +441,9 @@ fn apply_output_settings(
     if let Some(value) = input.disk_capture {
         guard.output.disk_capture = value;
     }
+    if let Some(tools) = &input.speech_tools {
+        guard.output.speech_tools.clone_from(tools);
+    }
     if let Some(value) = input.selection_rewrite {
         guard.output.selection_rewrite = value;
     }
@@ -497,6 +505,7 @@ pub(crate) fn status_from(cfg: &AppConfig) -> CorrectorStatus {
             .cleanup_profile_for_asr_provider(&cfg.asr.provider)
             .into(),
         app_cleanup: cfg.output.app_cleanup.clone(),
+        speech_tools: cfg.output.speech_tools.clone(),
         selection_rewrite: cfg.output.selection_rewrite,
         disk_capture: cfg.output.disk_capture,
         style: cfg.output.style().as_str().into(),
@@ -534,6 +543,7 @@ pub(crate) fn status_from(cfg: &AppConfig) -> CorrectorStatus {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorrectTextInput {
+    pub instruction: Option<String>,
     pub text: String,
 }
 
@@ -559,24 +569,27 @@ pub async fn correct_text(
         });
     }
 
-    let entries = {
-        let store_guard = state
-            .store
-            .lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        match store_guard.as_ref() {
-            Some(s) => s.list_dictionary().unwrap_or_default(),
-            None => vec![],
-        }
-    };
-
     let cfg = state
         .config
         .lock()
         .map_err(|_| "config lock poisoned".to_string())?
         .clone();
+    let corr = if let Some(instruction) = input.instruction {
+        crate::corrector_svc::rewrite_draft(&cfg, &text, &instruction).await?
+    } else {
+        let entries = {
+            let store_guard = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            match store_guard.as_ref() {
+                Some(s) => s.list_dictionary().unwrap_or_default(),
+                None => vec![],
+            }
+        };
 
-    let corr = run_correct(&cfg, &text, &entries).await;
+        run_correct(&cfg, &text, &entries).await
+    };
     Ok(CorrectTextOutcome {
         text: corr.text,
         model_applied: corr.model_applied,

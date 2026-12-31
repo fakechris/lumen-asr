@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest release: <a href="https://github.com/fakechris/lumen-asr/releases/tag/v0.5.2">v0.5.2</a></strong> (2026-12-30) · <a href="./docs/RELEASE_NOTES.md">What’s new</a> · <a href="https://github.com/fakechris/lumen-asr/releases">All releases</a>
+  <strong>Latest release: <a href="https://github.com/fakechris/lumen-asr/releases/tag/v0.6.0">v0.6.0</a></strong> (2026-12-31) · <a href="./docs/RELEASE_NOTES.md">What’s new</a> · <a href="https://github.com/fakechris/lumen-asr/releases">All releases</a>
 </p>
 
 <p align="center">
@@ -40,12 +40,11 @@
 
 Details and engine choices below.
 
-### What’s new in v0.5.2
+### What’s new in v0.6.0
 
-- **Dictation** buffers audio while connecting and can reuse checked sentences when you finish speaking.
-- **Performance** shows correction reuse trends and compares queued samples with the full recording.
-- **macOS** rechecks focus before pasting. For saved dictations with delivery warnings, you can copy the result or open its history entry.
-- **Settings** shows the desktop release version alongside the build revision.
+- Set vocabulary and cleanup rules for an app or an exact domain. Domain rules apply during final correction in incremental or adaptive realtime dictation when browser context is available and enabled.
+- Adaptive correction uses confirmed vocabulary and checks names and acronyms. Optional local review checks ambiguous spellings against a short audio segment.
+- Speak a complete shortcut to expand a template. In Record, type or dictate follow-up instructions and undo changes before inserting the draft.
 
 Full notes: [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md).
 
@@ -354,7 +353,7 @@ not paused; this option does not change the system mute switch.
 
 <p align="right"><a href="#english">English</a> · <a href="#中文">中文</a></p>
 
-**最新版本：[v0.5.2](https://github.com/fakechris/lumen-asr/releases/tag/v0.5.2)**（2026-12-30）· [更新内容](./docs/RELEASE_NOTES.md) · [全部版本](https://github.com/fakechris/lumen-asr/releases)
+**最新版本：[v0.6.0](https://github.com/fakechris/lumen-asr/releases/tag/v0.6.0)**（2026-12-31）· [更新内容](./docs/RELEASE_NOTES.md) · [全部版本](https://github.com/fakechris/lumen-asr/releases)
 
 ### 快速开始
 
@@ -365,12 +364,11 @@ not paused; this option does not change the system mute switch.
 
 细节与引擎选择见下文。
 
-### v0.5.2 更新
+### v0.6.0 更新
 
-- **听写**会在连接期间缓冲音频，松键后可复用已校对的句子。
-- **性能**页新增修正复用趋势，可对比实时入队和完整录音的采样数。
-- **macOS** 在粘贴前再次检查焦点。已保存的听写出现写入警告时，可直接复制结果或打开对应历史记录。
-- **设置**页显示桌面应用的发布版本和构建信息。
+- 按应用或完整域名配置词表和整理强度。实时听写使用增量或自适应模式、启用浏览器上下文并获取域名后，网站规则在最终校对时生效。
+- 增量校对使用已确认的词表，并检查专名和缩写。可开启本地复听，用短音频核对易混词。
+- 单独说出完整口令即可展开模板。在录音页可口述或输入指令，逐轮改写、撤销，确认后再插入。
 
 完整说明见 [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md)。
 
