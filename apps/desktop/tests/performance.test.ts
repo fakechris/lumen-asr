@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { engineLabel, buckets, summarize, stages, tokens, stream, type Sample } from "../src/performance.ts";
+import {
+  audioQueue,
+  revisionMetrics,
+  engineLabel,
+  buckets,
+  summarize,
+  stages,
+  tokens,
+  stream,
+  type Sample,
+} from "../src/performance.ts";
 
 test("nearest-rank percentiles exclude missing and invalid samples, retain zero", () => {
   const values = [...Array.from({ length: 20 }, (_, i) => i), null, undefined, NaN, -1];
@@ -30,4 +40,20 @@ test("bypassed correction and old stream metrics do not create artificial zeros"
 test("a batch fallback retains diagnostics without claiming streaming success", () => {
   const row = { engine: "batch", timing: { stream: { batch_fallback: true, two_pass: true } } } as Sample;
   assert.equal(engineLabel(row), "batch · 回退批量识别");
+});
+
+test("revision reuse counts sessions once and excludes unmeasured history", () => {
+  const rows = [undefined, null, "full", "prefix", "prefix", "miss"].map(
+    (revision_reuse) => ({ timing: { ai: { revision_reuse } } }) as Sample,
+  );
+  assert.deepEqual(
+    revisionMetrics.map((m) => summarize(rows.map(m.read), "总和")),
+    [1, 2, 1],
+  );
+  assert.equal(revisionMetrics[2].read(rows[0]), null);
+  assert.equal(audioQueue(rows[0]), null);
+  const sample = (queue_overflow: boolean) =>
+    ({ timing: { stream: { recorded_samples: 500, queued_samples: 350, queue_overflow } } }) as Sample;
+  assert.match(audioQueue(sample(false))!, /采样数差 150/);
+  assert.match(audioQueue(sample(true))!, /缓冲溢出/);
 });

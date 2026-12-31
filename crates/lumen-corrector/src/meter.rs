@@ -25,6 +25,11 @@ impl Meter {
             stats.final_budget_ms = Some(remaining.as_millis() as u64);
         }
     }
+    pub fn revision_reuse(&self, reuse: lumen_core::performance::RevisionReuse) {
+        if let Ok(mut stats) = self.0.lock() {
+            stats.revision_reuse = Some(reuse);
+        }
+    }
     pub fn snapshot(&self) -> AiTiming {
         self.0.lock().map(|v| v.clone()).unwrap_or_default()
     }

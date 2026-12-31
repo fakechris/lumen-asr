@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   copyToastLabel,
+  recoverySessionId,
   correctorFallbackKeptText,
   correctorFallbackNotice,
   correctorFallbackReasonLabel,
@@ -105,5 +106,22 @@ test("labels hyphenated rejection reasons from the backend", () => {
     const detail = correctorFallbackReasonLabel(key.replace(/-/g, "_"));
     assert.equal(correctorFallbackReasonLabel(key), detail);
     assert.ok(correctorFallbackReasonLabel("tail_" + key).includes(detail));
+  }
+});
+
+test("recovery links only a saved failed delivery, never an intentional copy or uncertain selection", () => {
+  for (const notice of [
+    "未插入文字，请检查输入框或剪贴板",
+    "需要「辅助功能」权限才能插入到其他 App，并且复制到剪贴板也失败了。请先从历史记录复制结果，并到 系统设置 → 隐私与安全性 → 辅助功能 打开 Lumen（或 lumen-asr-desktop）后重试。",
+    PASTE_NOT_LANDED_NOTICE,
+    "目标应用已切换，已复制到剪贴板",
+    "无法确认当前输入目标，已复制到剪贴板",
+    "未能插入，也无法写入剪贴板。",
+  ]) {
+    assert.equal(recoverySessionId("a", notice), "a");
+    assert.equal(recoverySessionId(undefined, notice), null);
+  }
+  for (const notice of [null, "已复制", "已发送改写，请检查选区", "未替换，请检查选区和校对设置"]) {
+    assert.equal(recoverySessionId("a", notice), null);
   }
 });

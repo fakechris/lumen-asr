@@ -100,3 +100,19 @@ export function formatAsrEngineLabel(engine?: string | null): string {
   if (sep < 0) return engine;
   return `${engine.slice(sep + 1)}（在线超时，改用本地）`;
 }
+
+// A plain copy confirmation can be intentional. Keep only a session ID for
+// recoverable failures, never a second copy of the transcript.
+export function recoverySessionId(id?: string, notice?: string | null): string | null {
+  if (!id || !notice) return null;
+  return notice.startsWith(PASTE_NOT_LANDED_NOTICE) ||
+    notice.includes("无法写入剪贴板") ||
+    notice.includes("复制到剪贴板也失败了") ||
+    notice.startsWith("未插入文字") ||
+    notice.startsWith("开始听写时未识别到输入目标") ||
+    notice.startsWith("无法确认当前输入目标") ||
+    notice.startsWith("目标应用已切换") ||
+    notice.startsWith("已复制 · 目标窗口可能以管理员运行")
+    ? id
+    : null;
+}

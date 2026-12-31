@@ -22,6 +22,7 @@ import {
 } from "./microphoneConsent";
 import {
   copyToastLabel,
+  recoverySessionId,
   PASTE_NOT_LANDED_NOTICE,
   correctorFallbackKeptText,
   correctorFallbackNotice,
@@ -225,6 +226,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [copyToast, setCopyToast] = useState<string | null>(null);
+  const [recoveryId, setRecoveryId] = useState<string | null>(null);
+  const [recoveryGate] = useState(() => new ClipboardWriteGate());
   const copyToastTimerRef = useRef<number | null>(null);
   const showCopyToast = useCallback((text: string) => {
     setCopyToast(text);
@@ -502,6 +505,8 @@ export default function App() {
         // Update history quietly — do not force-activate or jump UI aggressively.
         void refreshHealth();
         void refreshSessions();
+        recoveryGate.cancelPending();
+        setRecoveryId(recoverySessionId(p.outcome.session?.id, p.outcome.insertNotice));
         const copied = copyToastLabel(p.outcome.insertNotice);
         if (copied) showCopyToast(copied);
         // Stash for Record tab if user opens it; hotkey path must not steal OS focus.
@@ -518,7 +523,7 @@ export default function App() {
       un = fn;
     });
     return () => un?.();
-  }, [refreshHealth, refreshSessions, showCopyToast]);
+  }, [refreshHealth, refreshSessions, showCopyToast, recoveryGate]);
 
   // Meeting-detection prompt lifecycle: the backend emits `meeting-detected`
   // when a stable meeting-app input is seen, and `meeting-detection-cancelled`
@@ -865,6 +870,7 @@ export default function App() {
     }
   }, [tab, refreshSessions, refreshDict]);
 
+  const recovery = sessions.find((s) => s.id === recoveryId);
   const selected = sessions.find((s) => s.id === selectedId) ?? null;
 
   async function run(label: string, fn: () => Promise<void>) {
@@ -1184,6 +1190,41 @@ export default function App() {
               </button>
             </div>
           )}
+          {recovery && sessionMainText(recovery).trim() && (
+            <div className="banner" role="status">
+              <span>上次听写未确认写入，请先检查输入框。</span>
+              <button
+                type="button"
+                className="linkish"
+                disabled={busy}
+                onClick={async () => {
+                  try {
+                    const result = await recoveryGate.write(sessionMainText(recovery), (value) =>
+                      navigator.clipboard.writeText(value),
+                    );
+                    if (result === "copied") showCopyToast("已复制，请在目标输入框粘贴");
+                  } catch {
+                    setError("复制失败，请打开记录手动复制。");
+                  }
+                }}
+              >
+                复制结果
+              </button>
+              <button
+                type="button"
+                className="linkish"
+                onClick={() => {
+                  setSelectedId(recovery.id);
+                  setTab("history");
+                }}
+              >
+                查看记录
+              </button>
+              <button type="button" className="linkish" onClick={() => setRecoveryId(null)}>
+                关闭
+              </button>
+            </div>
+          )}
           {recoveryNotices.map((n) => (
             <div
               key={n.meetingId}
@@ -1230,6 +1271,10 @@ export default function App() {
                 onError={setError}
                 onBusy={setBusy}
                 onCopyToast={showCopyToast}
+                onRecovery={(id) => {
+                  recoveryGate.cancelPending();
+                  setRecoveryId(id);
+                }}
                 hotkeyLabel={hotkeyLabel}
                 onSaved={async () => {
                   await refreshSessions();
@@ -1748,6 +1793,7 @@ function RecordPanel({
   onSaved,
   onLearnCandidates,
   onCopyToast,
+  onRecovery,
   hotkeyLabel,
 }: {
   busy: boolean;
@@ -1755,6 +1801,7 @@ function RecordPanel({
   onBusy: (b: boolean) => void;
   onSaved: () => Promise<void>;
   onCopyToast: (text: string) => void;
+  onRecovery: (id: string | null) => void;
   hotkeyLabel: string;
   onLearnCandidates: (
     sessionId: string,
@@ -1956,6 +2003,7 @@ function RecordPanel({
       setSessionId(out.session?.id ?? null);
       setSessionHasAudio(Boolean(out.session?.audio_path));
       setLiveCandidates([]);
+      onRecovery(recoverySessionId(out.session?.id, out.insertNotice));
       const copied = copyToastLabel(out.insertNotice);
       if (copied) onCopyToast(copied);
       const corr = out.modelApplied
