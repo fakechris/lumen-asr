@@ -2193,8 +2193,8 @@ function RecordPanel({
             <option value="openai_audio">OpenAI Audio（在线，gpt-transcribe / 4o）</option>
             <option value="volcengine">火山 ASR（极速版，在线）</option>
             <option value="minimax">MiniMax ASR（在线）</option>
-            <option value="aliyun_qwen" disabled>
-              阿里 Qwen ASR（预设，流式待接）
+            <option value="aliyun_qwen">
+              阿里云 Qwen ASR（流式，在线）
             </option>
             <option value="soniox" disabled>
               Soniox（预设，待接）
@@ -2219,9 +2219,11 @@ function RecordPanel({
             </code>
           </p>
         )}
-        {provider === "openai_audio" && !ready && (
+        {(provider === "openai_audio" || provider === "aliyun_qwen") && !ready && (
           <p className="muted-text" style={{ fontSize: "0.85rem" }}>
-            请到「设置 → 语音识别」填写 OpenAI API Key 并保存，再回到此处录音。
+            请到「设置 → 语音识别」填写{" "}
+            {provider === "aliyun_qwen" ? "阿里云百炼（DashScope）" : "OpenAI"} API Key
+            并保存，再回到此处录音。
           </p>
         )}
         <div className="actions">
@@ -2514,6 +2516,8 @@ function SettingsPanel({
   const [asrApiKey, setAsrApiKey] = useState("");
   const [asrLanguage, setAsrLanguage] = useState("");
   const [volcMode, setVolcMode] = useState<import("./api").VolcDictationMode>("legacy");
+  const [qwenSmoothLevel, setQwenSmoothLevel] = useState(2);
+  const [qwenSmoothPrompt, setQwenSmoothPrompt] = useState("");
   const [asrRealtime, setAsrRealtime] = useState(false);
   const [asrHasKey, setAsrHasKey] = useState(false);
   const [asrAppId, setAsrAppId] = useState("");
@@ -2703,6 +2707,8 @@ function SettingsPanel({
         setAsrLanguage(asrC.language || "");
         setAsrRealtime(asrC.realtimeEnabled);
         setVolcMode(asrC.volcDictationMode ?? "legacy");
+        setQwenSmoothLevel(asrC.qwenSmoothLevel ?? 2);
+        setQwenSmoothPrompt(asrC.qwenSmoothPrompt ?? "");
         setAsrHasKey(asrC.hasApiKey);
         setAsrAppId(asrC.volcengineAppId || "");
         setAsrModels(asrStatus);
@@ -4289,7 +4295,9 @@ function SettingsPanel({
                       ? "已保存（留空不改）"
                       : asrProvider === "volcengine"
                         ? "Access Token / 新版 APP Key"
-                        : "必填"
+                        : asrProvider === "aliyun_qwen"
+                          ? "百炼 DashScope API Key"
+                          : "必填"
                 }
               />
             </div>
@@ -4305,10 +4313,50 @@ function SettingsPanel({
                 placeholder={
                   asrProvider === "openai_audio"
                     ? "建议填 zh：OpenAI 流式识别锁定语言，可显著减少中英混杂"
-                    : "可选 zh / en"
+                    : asrProvider === "aliyun_qwen"
+                      ? "可选 zh / en / ja / ko；留空自动识别"
+                      : "可选 zh / en"
                 }
               />
             </div>
+            {asrProvider === "aliyun_qwen" && (
+              <>
+                <div className="form-row">
+                  <label className="form-label" htmlFor="qwen-smooth-level">
+                    文本润色
+                  </label>
+                  <select
+                    id="qwen-smooth-level"
+                    className="input"
+                    disabled={busy || qwenSmoothPrompt.trim().length > 0}
+                    value={qwenSmoothPrompt.trim() ? 0 : qwenSmoothLevel}
+                    onChange={(e) => setQwenSmoothLevel(Number(e.target.value))}
+                  >
+                    <option value={0}>关闭</option>
+                    <option value={1}>等级 1</option>
+                    <option value={2}>等级 2（推荐）</option>
+                    <option value={3}>等级 3</option>
+                    <option value={4}>等级 4</option>
+                  </select>
+                </div>
+                <div className="form-row">
+                  <label className="form-label" htmlFor="qwen-smooth-prompt">
+                    润色提示词
+                  </label>
+                  <input
+                    id="qwen-smooth-prompt"
+                    className="input"
+                    value={qwenSmoothPrompt}
+                    disabled={busy}
+                    onChange={(e) => setQwenSmoothPrompt(e.target.value)}
+                    placeholder="可选：一句话描述润色要求，例如「去除重复表达，保留时间和数字」"
+                  />
+                </div>
+                <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
+                  Qwen-Audio-4 内置润色会去除语气词并整理表达；填写提示词后以提示词为准（不会再发送等级，二者互斥）。即时热词会自动使用个人词典词条。
+                </p>
+              </>
+            )}
             <div className="form-row">
               <label className="muted-text">
                 <input
@@ -4348,7 +4396,7 @@ function SettingsPanel({
               <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
                 {asrPresets.find((p) => p.id === asrProvider)?.realtime
                   ? "边说边识别，松开按键后立即可插入，并跳过 AI 修正（识别自带标点与热词偏置）。失败自动回退普通批式。"
-                  : "当前供应商暂不支持实时识别（支持：OpenAI Audio、火山引擎）。"}
+                  : "当前供应商暂不支持实时识别（支持：OpenAI Audio、火山引擎、阿里云 Qwen）。"}
               </p>
             )}
           </>
@@ -4380,6 +4428,10 @@ function SettingsPanel({
                     input.volcengineAppId = asrAppId.trim();
                     input.volcDictationMode = volcMode;
                   }
+                  if (asrProvider === "aliyun_qwen") {
+                    input.qwenSmoothLevel = qwenSmoothLevel;
+                    input.qwenSmoothPrompt = qwenSmoothPrompt.trim();
+                  }
                   const s = await api.saveAsrServiceConfig(input);
                   setAsrProvider(s.provider);
                   setSavedAsrProvider(s.provider);
@@ -4389,6 +4441,8 @@ function SettingsPanel({
                   setAsrLanguage(s.language);
                   setAsrRealtime(s.realtimeEnabled);
                   setVolcMode(s.volcDictationMode ?? "legacy");
+                  setQwenSmoothLevel(s.qwenSmoothLevel ?? 2);
+                  setQwenSmoothPrompt(s.qwenSmoothPrompt ?? "");
                   setAsrHasKey(s.hasApiKey);
                   setAsrAppId(s.volcengineAppId || "");
                   setAsrApiKey("");
@@ -4425,7 +4479,7 @@ function SettingsPanel({
         </div>
         <p className="muted-text">
           决定会议最终转写用哪个识别引擎（说话人分离始终在本地完成）。选择云端会把录音逐句上传到上方配置的在线
-          ASR（如 MiniMax / 火山 / OpenAI），通常对远场、口音更准，按时长计费；网络或鉴权失败的单句会自动回退本地引擎。
+          ASR（如 MiniMax / 火山 / OpenAI / 阿里云 Qwen），通常对远场、口音更准，按时长计费；网络或鉴权失败的单句会自动回退本地引擎。
         </p>
         <div className="form-row">
           <label className="muted-text">
@@ -4453,7 +4507,7 @@ function SettingsPanel({
           </p>
         ) : (
           <p className="muted-text" style={{ fontSize: "0.82rem", marginTop: 0 }}>
-            当前 ASR 供应商暂不支持实时流式（支持：OpenAI Audio、火山引擎）。
+            当前 ASR 供应商暂不支持实时流式（支持：OpenAI Audio、火山引擎、阿里云 Qwen）。
           </p>
         )}
       </section>

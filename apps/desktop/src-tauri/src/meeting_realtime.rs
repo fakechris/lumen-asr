@@ -55,13 +55,19 @@ pub(crate) fn build_meeting_realtime_config(state: &AppState) -> Option<Realtime
         })
         .unwrap_or_default();
     Some(RealtimeConfig {
-        provider,
+        provider: provider.clone(),
         api_key: asr_cfg.api_key.clone(),
         app_id: asr_cfg.volcengine_app_id.clone(),
         base_url: asr_cfg.base_url.clone(),
         language: asr_cfg.language.clone(),
         hotwords,
-        model: String::new(),
+        model: if provider == "aliyun_qwen" {
+            asr_cfg.model.clone()
+        } else {
+            String::new()
+        },
+        qwen_smooth_level: asr_cfg.qwen_smooth_level,
+        qwen_smooth_prompt: asr_cfg.qwen_smooth_prompt.clone(),
         two_pass: false,
         preview_on_pause: false,
         confirmed: None,

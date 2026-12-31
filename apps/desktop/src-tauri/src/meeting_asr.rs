@@ -68,7 +68,9 @@ pub(crate) fn build_meeting_transcribe_engine(
     // turn. `keyed_cloud_key_ready` also refuses a key still owned by the
     // outgoing provider after an incomplete provider switch.
     let cloud_ready = match provider {
-        "volcengine" | "minimax" | "openai_audio" => asr_cfg.keyed_cloud_key_ready(),
+        "volcengine" | "minimax" | "openai_audio" | "aliyun_qwen" => {
+            asr_cfg.keyed_cloud_key_ready()
+        }
         // A custom endpoint may be an auth-free gateway; a configured
         // base_url alone is enough to try.
         "custom" => !asr_cfg.api_key.trim().is_empty() || !asr_cfg.base_url.trim().is_empty(),
@@ -79,14 +81,17 @@ pub(crate) fn build_meeting_transcribe_engine(
             p if p.starts_with("local_") || p.is_empty() => {
                 "云端会议转写需要先在「设置 → 语音识别」选择在线 ASR（如 MiniMax ASR）并填写 API Key。".to_string()
             }
-            "aliyun_qwen" | "soniox" | "stepfun" | "mimo" => format!(
-                "在线 ASR「{provider}」仅预置了 endpoint，尚未接入客户端；请改用 MiniMax ASR、火山引擎或 OpenAI Audio。"
+            "soniox" | "stepfun" | "mimo" => format!(
+                "在线 ASR「{provider}」仅预置了 endpoint，尚未接入客户端；请改用 MiniMax ASR、火山引擎、OpenAI Audio 或阿里云 Qwen ASR。"
             ),
+            "aliyun_qwen" => "请先在「设置 → 语音识别」填写阿里云百炼（DashScope）API Key 并保存。".to_string(),
             _ => "云端会议转写需要在「设置 → 语音识别」填写在线 ASR 的 API Key。".to_string(),
         });
     }
 
-    let primary = crate::dictation::build_cloud_asr_engine(provider, &asr_cfg)?;
+    // Meeting turns carry their hotwords on each `AsrRequest` from
+    // `MeetingOptions.hotwords`, so the engine-level fallback stays empty.
+    let primary = crate::dictation::build_cloud_asr_engine(provider, &asr_cfg, &[])?;
     tracing::info!(
         provider,
         turn_concurrency = MEETING_TURN_CONCURRENCY,

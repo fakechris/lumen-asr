@@ -2,7 +2,7 @@
 //! while the user speaks. Two-pass dictation can forward confirmed snapshots
 //! for optional cleanup. The final response owns the transcript.
 //!
-//! Two providers today:
+//! Three providers today:
 //! - OpenAI Realtime **transcription session** (`gpt-realtime-transcribe`):
 //!   WebSocket JSON events, `input_audio_buffer.append` with base64 pcm16,
 //!   server VAD, per-utterance `transcription.completed` (plus `partial`
@@ -11,6 +11,11 @@
 //!   WebSocket protocol — 4-byte header + JSON payloads, per-packet
 //!   responses, hotwords in the initial full request, punctuation + ITN on
 //!   by default, final signaled by a negative-sequence audio packet.
+//! - Aliyun Qwen-Audio-4-ASR-Streaming (`api-ws/v1/inference`): JSON
+//!   `run-task` → wait `task-started` → binary 16 kHz PCM frames →
+//!   `result-generated` sentences (partial + `sentence_end`) → `finish-task`
+//!   → `task-finished`. Hotwords travel as `vocabulary`, text polish as
+//!   `disfluency_removal_enabled` + `smooth_level` / `smooth_prompt`.
 //!
 //! MiniMax has no realtime ASR (file batch + "fake streaming" SSE only) and
 //! is deliberately unsupported here.
@@ -27,7 +32,13 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 /// Providers with a realtime implementation.
-pub const REALTIME_PROVIDERS: [&str; 2] = ["openai_audio", "volcengine"];
+pub const REALTIME_PROVIDERS: [&str; 3] = ["openai_audio", "volcengine", "aliyun_qwen"];
+
+/// Default DashScope endpoint for Qwen-Audio streaming. Workspace-scoped
+/// deployments can enter the full `wss://{WorkspaceId}.cn-beijing…` URL (or
+/// the https base host) in Settings; the route helper normalizes it.
+pub const QWEN_DEFAULT_ENDPOINT: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+pub const QWEN_DEFAULT_MODEL: &str = "qwen-audio-4-asr-streaming";
 
 pub fn provider_supports_realtime(provider: &str) -> bool {
     REALTIME_PROVIDERS.contains(&provider)
@@ -35,7 +46,8 @@ pub fn provider_supports_realtime(provider: &str) -> bool {
 
 /// Target PCM16 sample rate the provider expects.
 fn target_rate(provider: &str) -> u32 {
-    // OpenAI Realtime pcm16 input is 24 kHz mono; Volcengine sauc is 16 kHz.
+    // OpenAI Realtime pcm16 input is 24 kHz mono; Volcengine sauc and
+    // Qwen-Audio streaming are 16 kHz.
     match provider {
         "openai_audio" => 24_000,
         _ => 16_000,
@@ -55,6 +67,10 @@ pub struct RealtimeConfig {
     /// Hotwords biasing the recognizer.
     pub hotwords: Vec<String>,
     pub model: String,
+    /// Qwen-Audio-4 文本润色等级：0 关闭，1–4 对应 `smooth_level`。
+    pub qwen_smooth_level: u8,
+    /// Qwen-Audio-4 润色提示词；非空时优先于等级（两者不同时下发）。
+    pub qwen_smooth_prompt: String,
     pub two_pass: bool,
     pub preview_on_pause: bool,
     pub(crate) confirmed: Option<tokio::sync::watch::Sender<Snapshot>>,
@@ -71,6 +87,8 @@ impl Default for RealtimeConfig {
             language: String::new(),
             hotwords: Vec::new(),
             model: String::new(),
+            qwen_smooth_level: 0,
+            qwen_smooth_prompt: String::new(),
             two_pass: false,
             preview_on_pause: false,
             confirmed: None,
@@ -136,6 +154,10 @@ pub struct RealtimeSession {
     /// Volcengine only: the last on-wire message sequence. The initial full
     /// request consumes `1`; audio packets continue from `2`.
     seq: i32,
+    /// Aliyun Qwen only: the task_id shared by run-task and finish-task.
+    task_id: String,
+    /// Idle deadline while draining final results in `finish_with`.
+    finish_timeout: Duration,
 }
 
 impl RealtimeSession {
@@ -143,12 +165,21 @@ impl RealtimeSession {
         match config.provider.as_str() {
             "openai_audio" => Self::open_openai(config).await,
             "volcengine" => Self::open_volcengine(config).await,
+            "aliyun_qwen" => Self::open_aliyun_qwen(config).await,
             other => Err(format!("provider {other} has no realtime ASR")),
         }
     }
 
     pub fn sample_rate(&self) -> u32 {
         target_rate(&self.provider)
+    }
+
+    /// Override the per-event idle deadline used while draining final results
+    /// in [`Self::finish_with`] (default 10 s). Batch adapters pass their
+    /// overall request deadline so a slow decode is not cut short.
+    pub fn with_finish_timeout(mut self, timeout: Duration) -> Self {
+        self.finish_timeout = timeout;
+        self
     }
 
     /// Send one chunk of interleaved-free mono PCM16 little-endian bytes.
@@ -178,6 +209,11 @@ impl RealtimeSession {
                     .await
                     .map_err(|e| format!("ws send: {e}"))
             }
+            "aliyun_qwen" => self
+                .writer
+                .send(Message::Binary(pcm16.to_vec()))
+                .await
+                .map_err(|e| format!("ws send: {e}")),
             _ => unreachable!("constructor validated the provider"),
         }
     }
@@ -197,6 +233,7 @@ impl RealtimeSession {
         tail: &[u8],
         on_event: &mut (dyn FnMut(&RealtimeEvent) + Send),
     ) -> Result<RealtimeOutcome, String> {
+        let provider = self.provider.clone();
         match self.provider.as_str() {
             "openai_audio" => {
                 // Commit flushes the trailing utterance immediately (the
@@ -219,6 +256,16 @@ impl RealtimeSession {
                     .await
                     .map_err(|e| format!("ws send last: {e}"))?;
             }
+            "aliyun_qwen" => {
+                // finish-task ends the audio stream; the remaining results
+                // arrive until task-finished (the reader emits Done).
+                self.writer
+                    .send(Message::Text(
+                        aliyun_qwen_finish_task(&self.task_id).to_string(),
+                    ))
+                    .await
+                    .map_err(|e| format!("qwen finish-task send: {e}"))?;
+            }
             _ => unreachable!(),
         }
         // Completion is EVENT-DRIVEN: the reader task emits Done when the
@@ -230,13 +277,18 @@ impl RealtimeSession {
         // mid-speech utterances back in).
         self.commit_phase
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let deadline = Duration::from_secs(10);
+        let deadline = self.finish_timeout;
         let mut outcome = RealtimeOutcome::default();
         let mut text_parts: Vec<String> = Vec::new();
+        let mut completed = false;
+        let mut timed_out = false;
         loop {
             let event = match tokio::time::timeout(deadline, self.events.recv()).await {
                 Ok(event) => event,
-                Err(_) => break, // safety net only
+                Err(_) => {
+                    timed_out = true;
+                    break; // safety net only (Qwen turns this into a failure below)
+                }
             };
             let Some(event) = event else { break };
             on_event(&event);
@@ -247,11 +299,25 @@ impl RealtimeSession {
                         text_parts.push(text.trim().to_string());
                     }
                 }
-                RealtimeEvent::Done => break,
+                RealtimeEvent::Done => {
+                    completed = true;
+                    break;
+                }
                 RealtimeEvent::Failed { message } => return Err(message),
             }
         }
-        outcome.text = text_parts.join(" ");
+        if provider == "aliyun_qwen" && !completed {
+            // Qwen defines `task-finished` (Done) as completion. A socket close
+            // or idle expiry before it may have delivered only a prefix, so
+            // callers must see an error and fall back to recovery instead of
+            // accepting a partial transcript as success.
+            return Err(if timed_out {
+                "qwen realtime: timed out waiting for task-finished".into()
+            } else {
+                "qwen realtime: stream ended before task-finished".into()
+            });
+        }
+        outcome.text = join_utterances(&provider, &text_parts);
         Ok(outcome)
     }
 
@@ -507,6 +573,8 @@ impl RealtimeSession {
             writer,
             events: rx,
             seq: 0,
+            task_id: String::new(),
+            finish_timeout: Duration::from_secs(10),
         })
     }
 
@@ -695,7 +763,421 @@ impl RealtimeSession {
             writer,
             events: rx,
             seq: 1,
+            task_id: String::new(),
+            finish_timeout: Duration::from_secs(10),
         })
+    }
+
+    // ── Aliyun Qwen-Audio-4-ASR-Streaming ───────────────────────────────
+
+    async fn open_aliyun_qwen(config: &RealtimeConfig) -> Result<Self, String> {
+        use serde_json::Value;
+        let endpoint = aliyun_qwen_endpoint(&config.base_url);
+        let mut request = endpoint
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("url: {e}"))?;
+        request.headers_mut().insert(
+            "Authorization",
+            format!("bearer {}", config.api_key.trim())
+                .parse()
+                .map_err(|_| "invalid authorization header".to_string())?,
+        );
+
+        let (ws, _resp) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| format!("realtime connect: {e}"))?;
+        let (mut writer, mut reader) = ws.split();
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let model = if config.model.trim().is_empty() {
+            QWEN_DEFAULT_MODEL.to_string()
+        } else {
+            config.model.trim().to_string()
+        };
+        let run_task = aliyun_qwen_run_task(&task_id, &model, config);
+        writer
+            .send(Message::Text(run_task.to_string()))
+            .await
+            .map_err(|e| format!("qwen run-task send: {e}"))?;
+
+        // Audio must not be sent before task-started (docs: run-task only
+        // starts/configures the task). Wait for it synchronously so the
+        // caller's first `send_audio` is already legal.
+        let mut started = false;
+        let handshake_deadline = Duration::from_secs(10);
+        while !started {
+            let next = tokio::time::timeout(handshake_deadline, reader.next())
+                .await
+                .map_err(|_| "qwen realtime: timed out waiting for task-started".to_string())?;
+            let frame = match next {
+                Some(Ok(frame)) => frame,
+                Some(Err(error)) => return Err(format!("ws read: {error}")),
+                None => return Err("qwen realtime: connection closed before task-started".into()),
+            };
+            let text = match frame {
+                Message::Text(text) => text.to_string(),
+                Message::Close(_) => {
+                    return Err("qwen realtime: connection closed before task-started".into());
+                }
+                _ => continue,
+            };
+            let value: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            match value
+                .pointer("/header/event")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+            {
+                "task-started" => started = true,
+                "task-failed" => return Err(qwen_event_error(&value)),
+                _ => {}
+            }
+        }
+
+        let (tx, rx) = mpsc::channel(64);
+        let commit_phase = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(async move {
+            let mut state = QwenSentenceState::default();
+            let mut finished = false;
+            while let Some(frame) =
+                tokio::select! { frame=reader.next()=>frame, _=tx.closed()=>return }
+            {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        let _ = tx
+                            .send(RealtimeEvent::Failed {
+                                message: format!("ws read: {error}"),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let text = match frame {
+                    Message::Text(text) => text.to_string(),
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                let value: Value = match serde_json::from_str(&text) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                };
+                match value
+                    .pointer("/header/event")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                {
+                    "result-generated" => {
+                        for event in qwen_result_events(&value, &mut state) {
+                            if tx.send(event).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    "task-finished" => {
+                        finished = true;
+                        let _ = tx.send(RealtimeEvent::Done).await;
+                        break;
+                    }
+                    "task-failed" => {
+                        let _ = tx
+                            .send(RealtimeEvent::Failed {
+                                message: qwen_event_error(&value),
+                            })
+                            .await;
+                        return;
+                    }
+                    "error" => {
+                        let message = value
+                            .pointer("/payload/message")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                value
+                                    .pointer("/header/error_message")
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or("qwen realtime error");
+                        let _ = tx
+                            .send(RealtimeEvent::Failed {
+                                message: message.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if !finished {
+                // Only `task-finished` is completion; a close before it may
+                // leave the transcript incomplete.
+                let _ = tx
+                    .send(RealtimeEvent::Failed {
+                        message: "qwen realtime: stream ended before task-finished".into(),
+                    })
+                    .await;
+            }
+        });
+
+        Ok(RealtimeSession {
+            provider: "aliyun_qwen".into(),
+            commit_phase,
+            writer,
+            events: rx,
+            seq: 0,
+            task_id,
+            finish_timeout: Duration::from_secs(10),
+        })
+    }
+}
+
+// ── Aliyun Qwen-Audio-4-ASR-Streaming helpers ────────────────────────────
+
+/// Normalize the configured Base URL to the inference WebSocket endpoint.
+/// Accepts the full `wss://…/api-ws/v1/inference` URL, a bare base host
+/// (`https://dashscope.aliyuncs.com`, `https://{WorkspaceId}.cn-beijing.…`),
+/// or a `ws://` local test endpoint. The path follows the documented
+/// `DASHSCOPE_BASE_URL` → `wss://<host>/api-ws/v1/inference` mapping.
+pub(crate) fn aliyun_qwen_endpoint(base_url: &str) -> String {
+    const INFERENCE_PATH: &str = "/api-ws/v1/inference";
+    let raw = base_url.trim();
+    let raw = if raw.is_empty() {
+        QWEN_DEFAULT_ENDPOINT
+    } else {
+        raw
+    };
+    let (scheme, rest) = if let Some(rest) = raw.strip_prefix("wss://") {
+        ("wss", rest)
+    } else if let Some(rest) = raw.strip_prefix("ws://") {
+        ("ws", rest)
+    } else if let Some(rest) = raw.strip_prefix("https://") {
+        ("wss", rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        ("ws", rest)
+    } else {
+        ("wss", raw)
+    };
+    let rest = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('/');
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let path = if path.contains("/api-ws/") {
+        path.to_string()
+    } else {
+        INFERENCE_PATH.to_string()
+    };
+    format!("{scheme}://{authority}{path}")
+}
+
+/// Instant hotwords for Qwen: `vocabulary` maps each term to a weight in
+/// `[1,5]` (or `50` for super hotwords, capped at 50 per request). The app's
+/// dictionary terms use the strongest standard weight (5); the provider caps
+/// the merged list at 2000 entries.
+fn qwen_vocabulary(hotwords: &[String]) -> serde_json::Map<String, serde_json::Value> {
+    let mut vocabulary = serde_json::Map::new();
+    for term in hotwords {
+        if vocabulary.len() >= 2000 {
+            break;
+        }
+        let word = term.trim();
+        if word.is_empty() || vocabulary.contains_key(word) {
+            continue;
+        }
+        vocabulary.insert(word.to_string(), serde_json::Value::from(5));
+    }
+    vocabulary
+}
+
+const QWEN_LANGUAGE_CODES: [&str; 30] = [
+    "zh", "en", "ja", "ko", "vi", "th", "id", "ms", "tl", "hi", "ar", "fr", "de", "es", "pt", "ru",
+    "it", "nl", "sv", "da", "fi", "no", "el", "pl", "cs", "hu", "ro", "bg", "hr", "sk",
+];
+
+/// Map a BCP-47 / UI language hint to the primary Qwen language code.
+/// Unsupported or empty hints are omitted so the model auto-detects.
+fn qwen_language_hint(language: &str) -> Option<String> {
+    let trimmed = language.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let primary = trimmed
+        .split(['-', '_', ',', ' ', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let normalized = match primary.as_str() {
+        "cn" | "cmn" | "chinese" | "mandarin" => "zh",
+        other => other,
+    };
+    QWEN_LANGUAGE_CODES
+        .contains(&normalized)
+        .then(|| normalized.to_string())
+}
+
+fn aliyun_qwen_run_task(task_id: &str, model: &str, config: &RealtimeConfig) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let mut parameters = serde_json::Map::new();
+    parameters.insert("format".into(), Value::from("pcm"));
+    parameters.insert("sample_rate".into(), Value::from(16_000));
+    // Keep long silent stretches alive (default false closes the socket) and
+    // ask for intermediate previews explicitly (the documented default varies
+    // by region; the parser already handles per-sentence partial events).
+    parameters.insert("heartbeat".into(), Value::Bool(true));
+    parameters.insert("intermediate_result_enabled".into(), Value::Bool(true));
+    if let Some(code) = qwen_language_hint(&config.language) {
+        parameters.insert("language_hints".into(), json!([code]));
+    }
+    let vocabulary = qwen_vocabulary(&config.hotwords);
+    if !vocabulary.is_empty() {
+        parameters.insert("vocabulary".into(), Value::Object(vocabulary));
+    }
+    // The provider rejects a level combined with a non-blank prompt, so the
+    // prompt takes precedence and only one of the two is ever sent.
+    let prompt = config.qwen_smooth_prompt.trim();
+    if !prompt.is_empty() {
+        parameters.insert("disfluency_removal_enabled".into(), Value::Bool(true));
+        parameters.insert("smooth_prompt".into(), Value::from(prompt));
+    } else if (1..=4).contains(&config.qwen_smooth_level) {
+        parameters.insert("disfluency_removal_enabled".into(), Value::Bool(true));
+        parameters.insert("smooth_level".into(), Value::from(config.qwen_smooth_level));
+    }
+    json!({
+        "header": {
+            "action": "run-task",
+            "task_id": task_id,
+            "streaming": "duplex"
+        },
+        "payload": {
+            "task_group": "audio",
+            "task": "asr",
+            "function": "recognition",
+            "model": model,
+            "parameters": Value::Object(parameters),
+            "input": {}
+        }
+    })
+}
+
+fn aliyun_qwen_finish_task(task_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "header": {
+            "action": "finish-task",
+            "task_id": task_id,
+            "streaming": "duplex"
+        },
+        "payload": {
+            "input": {}
+        }
+    })
+}
+
+fn qwen_event_error(value: &serde_json::Value) -> String {
+    let code = value
+        .pointer("/header/error_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let message = value
+        .pointer("/header/error_message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    match (code, message) {
+        ("", "") => "qwen realtime task failed".into(),
+        (code, "") => format!("qwen realtime task failed ({code})"),
+        ("", message) => format!("qwen realtime task failed: {message}"),
+        (code, message) if code == message => format!("qwen realtime task failed: {message}"),
+        (code, message) => format!("qwen realtime task failed ({code}): {message}"),
+    }
+}
+
+/// Accumulated final sentences for one Qwen task. `sentence` events are
+/// per-sentence, not cumulative — the prefix keeps live previews and the
+/// final join coherent across multiple sentences.
+#[derive(Default)]
+struct QwenSentenceState {
+    finalized: String,
+    last_final_sentence_id: i64,
+}
+
+/// Convert one server event into realtime events. Reads `payload.output.
+/// sentence` only (the docs warn `output.text` / `output.output` may differ
+/// or duplicate). Heartbeats (`heartbeat=true` / `sentence_id=0`) and
+/// `stash` previews are ignored for the final transcript.
+fn qwen_result_events(
+    value: &serde_json::Value,
+    state: &mut QwenSentenceState,
+) -> Vec<RealtimeEvent> {
+    if value.pointer("/header/event").and_then(|v| v.as_str()) != Some("result-generated") {
+        return Vec::new();
+    }
+    let Some(sentence) = value.pointer("/payload/output/sentence") else {
+        return Vec::new();
+    };
+    if sentence.get("heartbeat").and_then(|v| v.as_bool()) == Some(true) {
+        return Vec::new();
+    }
+    let sentence_id = sentence
+        .get("sentence_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if sentence_id <= 0 {
+        return Vec::new();
+    }
+    let text = sentence
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let sentence_end = sentence.get("sentence_end").and_then(|v| v.as_bool()) == Some(true);
+    let mut events = Vec::new();
+    if sentence_end {
+        if state.last_final_sentence_id >= sentence_id {
+            return events;
+        }
+        state.last_final_sentence_id = sentence_id;
+        if text.is_empty() {
+            return events;
+        }
+        state.finalized = if state.finalized.is_empty() {
+            text.to_string()
+        } else {
+            lumen_asr::join_transcripts(&[state.finalized.as_str(), text])
+        };
+        events.push(RealtimeEvent::Utterance {
+            text: text.to_string(),
+        });
+        events.push(RealtimeEvent::Partial {
+            text: state.finalized.clone(),
+        });
+    } else {
+        if sentence_id <= state.last_final_sentence_id || text.is_empty() {
+            return events;
+        }
+        let preview = if state.finalized.is_empty() {
+            text.to_string()
+        } else {
+            lumen_asr::join_transcripts(&[state.finalized.as_str(), text])
+        };
+        events.push(RealtimeEvent::Partial { text: preview });
+    }
+    events
+}
+
+/// Join finalized utterances. Qwen emits per-sentence text with punctuation;
+/// join_transcripts only inserts spaces at Latin↔Latin boundaries.
+fn join_utterances(provider: &str, parts: &[String]) -> String {
+    if provider == "aliyun_qwen" {
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        lumen_asr::join_transcripts(&refs)
+    } else {
+        parts.join(" ")
     }
 }
 
@@ -1098,10 +1580,227 @@ mod tests {
     fn realtime_support_matrix_matches_the_providers() {
         assert!(provider_supports_realtime("openai_audio"));
         assert!(provider_supports_realtime("volcengine"));
+        assert!(provider_supports_realtime("aliyun_qwen"));
         assert!(!provider_supports_realtime("minimax"));
+        assert!(!provider_supports_realtime("soniox"));
         assert!(!provider_supports_realtime("local_sensevoice"));
         assert_eq!(target_rate("openai_audio"), 24_000);
         assert_eq!(target_rate("volcengine"), 16_000);
+        assert_eq!(target_rate("aliyun_qwen"), 16_000);
+    }
+
+    #[test]
+    fn aliyun_qwen_endpoint_normalizes_hosts_and_paths() {
+        assert_eq!(aliyun_qwen_endpoint(""), QWEN_DEFAULT_ENDPOINT);
+        assert_eq!(
+            aliyun_qwen_endpoint("https://dashscope.aliyuncs.com"),
+            "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+        );
+        assert_eq!(
+            aliyun_qwen_endpoint("https://ws-abc.cn-beijing.maas.aliyuncs.com/"),
+            "wss://ws-abc.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+        );
+        assert_eq!(
+            aliyun_qwen_endpoint(
+                "wss://ws-abc.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference"
+            ),
+            "wss://ws-abc.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference"
+        );
+        assert_eq!(
+            aliyun_qwen_endpoint("ws://127.0.0.1:1234"),
+            "ws://127.0.0.1:1234/api-ws/v1/inference"
+        );
+    }
+
+    #[test]
+    fn aliyun_qwen_run_task_carries_hotwords_language_and_polish() {
+        let config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            language: "zh-CN".into(),
+            hotwords: vec![
+                "Lumen".into(),
+                " 豆包 ".into(),
+                "Lumen".into(),
+                "   ".into(),
+            ],
+            qwen_smooth_level: 3,
+            ..Default::default()
+        };
+        let body = aliyun_qwen_run_task("task-123", QWEN_DEFAULT_MODEL, &config);
+        assert_eq!(body["header"]["action"], "run-task");
+        assert_eq!(body["header"]["task_id"], "task-123");
+        assert_eq!(body["header"]["streaming"], "duplex");
+        assert_eq!(body["payload"]["task_group"], "audio");
+        assert_eq!(body["payload"]["task"], "asr");
+        assert_eq!(body["payload"]["function"], "recognition");
+        assert_eq!(body["payload"]["model"], QWEN_DEFAULT_MODEL);
+        let parameters = &body["payload"]["parameters"];
+        assert_eq!(parameters["format"], "pcm");
+        assert_eq!(parameters["sample_rate"], 16_000);
+        assert_eq!(parameters["vocabulary"]["Lumen"], 5);
+        assert_eq!(parameters["vocabulary"]["豆包"], 5);
+        assert_eq!(parameters["vocabulary"].as_object().unwrap().len(), 2);
+        assert_eq!(parameters["language_hints"], serde_json::json!(["zh"]));
+        assert_eq!(parameters["disfluency_removal_enabled"], true);
+        assert_eq!(parameters["smooth_level"], 3);
+        assert!(parameters.get("smooth_prompt").is_none());
+        assert_eq!(parameters["heartbeat"], true);
+        assert_eq!(parameters["intermediate_result_enabled"], true);
+        assert_eq!(body["payload"]["input"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn aliyun_qwen_polish_prompt_wins_and_never_sends_both_fields() {
+        let mut config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            qwen_smooth_level: 4,
+            qwen_smooth_prompt: " 去除重复表达，保留时间数字 ".into(),
+            ..Default::default()
+        };
+        let body = aliyun_qwen_run_task("t", QWEN_DEFAULT_MODEL, &config);
+        let parameters = &body["payload"]["parameters"];
+        assert_eq!(parameters["disfluency_removal_enabled"], true);
+        assert_eq!(parameters["smooth_prompt"], "去除重复表达，保留时间数字");
+        assert!(parameters.get("smooth_level").is_none());
+
+        config.qwen_smooth_prompt.clear();
+        config.qwen_smooth_level = 0;
+        let body = aliyun_qwen_run_task("t", QWEN_DEFAULT_MODEL, &config);
+        let parameters = &body["payload"]["parameters"];
+        assert!(parameters.get("disfluency_removal_enabled").is_none());
+        assert!(parameters.get("smooth_level").is_none());
+        assert!(parameters.get("smooth_prompt").is_none());
+
+        // Out-of-range levels are ignored defensively (save clamps too).
+        config.qwen_smooth_level = 9;
+        let body = aliyun_qwen_run_task("t", QWEN_DEFAULT_MODEL, &config);
+        assert!(body["payload"]["parameters"]
+            .get("disfluency_removal_enabled")
+            .is_none());
+    }
+
+    #[test]
+    fn aliyun_qwen_language_and_finish_task_shapes() {
+        assert_eq!(qwen_language_hint("en_US"), Some("en".into()));
+        assert_eq!(qwen_language_hint("zh-Hans"), Some("zh".into()));
+        assert_eq!(qwen_language_hint("pt-BR"), Some("pt".into()));
+        assert_eq!(qwen_language_hint("xx-YY"), None);
+        assert_eq!(qwen_language_hint(""), None);
+
+        let finish = aliyun_qwen_finish_task("task-9");
+        assert_eq!(finish["header"]["action"], "finish-task");
+        assert_eq!(finish["header"]["task_id"], "task-9");
+        assert_eq!(finish["header"]["streaming"], "duplex");
+        assert_eq!(finish["payload"]["input"], serde_json::json!({}));
+
+        let failed = serde_json::json!({
+            "header": {"event": "task-failed", "error_code": "UNSUPPORTED_FORMAT", "error_message": "bad format"}
+        });
+        assert_eq!(
+            qwen_event_error(&failed),
+            "qwen realtime task failed (UNSUPPORTED_FORMAT): bad format"
+        );
+    }
+
+    #[test]
+    fn qwen_result_events_track_sentences_and_ignore_heartbeat_stash() {
+        let event = |sentence: serde_json::Value| {
+            serde_json::json!({
+                "header": {"event": "result-generated"},
+                "payload": {"output": {"sentence": sentence}}
+            })
+        };
+        let mut state = QwenSentenceState::default();
+        assert_eq!(
+            qwen_result_events(
+                &event(
+                    serde_json::json!({"sentence_id": 1, "sentence_end": false, "text": "情感"})
+                ),
+                &mut state
+            ),
+            vec![RealtimeEvent::Partial {
+                text: "情感".into()
+            }]
+        );
+        assert_eq!(
+            qwen_result_events(
+                &event(
+                    serde_json::json!({"sentence_id": 1, "sentence_end": true, "text": "请把report发给罗科。"})
+                ),
+                &mut state
+            ),
+            vec![
+                RealtimeEvent::Utterance {
+                    text: "请把report发给罗科。".into()
+                },
+                RealtimeEvent::Partial {
+                    text: "请把report发给罗科。".into()
+                }
+            ]
+        );
+        assert_eq!(
+            qwen_result_events(
+                &event(
+                    serde_json::json!({"sentence_id": 2, "sentence_end": false, "text": "下周"})
+                ),
+                &mut state
+            ),
+            vec![RealtimeEvent::Partial {
+                text: "请把report发给罗科。下周".into()
+            }]
+        );
+        assert_eq!(
+            qwen_result_events(
+                &event(serde_json::json!({
+                    "sentence_id": 2,
+                    "sentence_end": true,
+                    "text": "下周上线。",
+                    "stash": {"sentence_id": 3, "text": "别忘记"}
+                })),
+                &mut state
+            ),
+            vec![
+                RealtimeEvent::Utterance {
+                    text: "下周上线。".into()
+                },
+                RealtimeEvent::Partial {
+                    text: "请把report发给罗科。下周上线。".into()
+                }
+            ]
+        );
+        // Duplicate final, heartbeat and stale partial never emit anything.
+        assert!(qwen_result_events(
+            &event(serde_json::json!({"sentence_id": 2, "sentence_end": true, "text": "重复"})),
+            &mut state
+        )
+        .is_empty());
+        assert!(qwen_result_events(
+            &event(serde_json::json!({"sentence_id": 0, "heartbeat": true, "sentence_end": false, "text": ""})),
+            &mut state
+        )
+        .is_empty());
+        assert!(qwen_result_events(
+            &event(serde_json::json!({"sentence_id": 2, "sentence_end": false, "text": "旧结果"})),
+            &mut state
+        )
+        .is_empty());
+
+        let mut english = QwenSentenceState::default();
+        qwen_result_events(
+            &event(serde_json::json!({"sentence_id": 1, "sentence_end": true, "text": "Hello."})),
+            &mut english,
+        );
+        assert_eq!(
+            qwen_result_events(
+                &event(
+                    serde_json::json!({"sentence_id": 2, "sentence_end": false, "text": "World"})
+                ),
+                &mut english
+            ),
+            vec![RealtimeEvent::Partial {
+                text: "Hello. World".into()
+            }]
+        );
     }
 
     #[test]
@@ -1170,6 +1869,39 @@ mod tests {
         for chunk in data.chunks(3200) {
             session.send_audio(chunk).await.expect("send");
             tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let outcome = session.finish().await.expect("finish");
+        println!("FINAL: [{}]", outcome.text);
+        assert!(!outcome.text.trim().is_empty(), "expected a transcript");
+    }
+
+    /// Live smoke test (Aliyun Qwen-Audio-4-ASR-Streaming): run with a Bailian
+    /// / DashScope key and a 16 kHz mono PCM16 spoken wav. `DASHSCOPE_BASE_URL`
+    /// optionally selects a workspace-scoped host (e.g.
+    /// `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com`). Run:
+    ///   DASHSCOPE_API_KEY=… REALTIME_WAV=/tmp/rt16k.wav \
+    ///     cargo test -p lumen-asr-desktop realtime_aliyun_qwen_smoke --ignored -- --nocapture
+    #[tokio::test]
+    #[ignore = "live network test; needs DASHSCOPE_API_KEY and REALTIME_WAV"]
+    async fn realtime_aliyun_qwen_smoke() {
+        let key = std::env::var("DASHSCOPE_API_KEY").expect("DASHSCOPE_API_KEY");
+        let base_url = std::env::var("DASHSCOPE_BASE_URL").unwrap_or_default();
+        let wav_path = std::env::var("REALTIME_WAV").expect("REALTIME_WAV");
+        let pcm16 = std::fs::read(&wav_path).expect("wav");
+        let data = wav_payload(&pcm16);
+        let config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: key,
+            base_url,
+            hotwords: vec!["Lumen".into()],
+            qwen_smooth_level: 2,
+            ..RealtimeConfig::default()
+        };
+        let mut session = RealtimeSession::open(&config).await.expect("open");
+        assert_eq!(session.sample_rate(), 16_000);
+        for chunk in data.chunks(3200) {
+            session.send_audio(chunk).await.expect("send");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let outcome = session.finish().await.expect("finish");
         println!("FINAL: [{}]", outcome.text);
@@ -1463,6 +2195,7 @@ pub fn spawn_realtime_run(
     let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
     let (mut outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
     let partial_for_task = std::sync::Arc::clone(&partial);
+    let provider_for_join = provider.clone();
     let collected = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let collected_for_task = std::sync::Arc::clone(&collected);
     let collected_for_merge = std::sync::Arc::clone(&collected_for_task);
@@ -1511,7 +2244,7 @@ pub fn spawn_realtime_run(
                 // transcript.
                 parts.push(res.trailing_partial.trim().to_string());
             }
-            res.text = parts.join(" ");
+            res.text = join_utterances(&provider_for_join, &parts);
         }
         let _ = outcome_tx.send(outcome);
     });
@@ -2173,22 +2906,40 @@ async fn run_meeting_pump_inner(
             }
         }
 
-        // Flush tail + finish: collect any remaining utterances.
+        // Flush tail + finish: collect any remaining utterances, including
+        // those delivered during the final drain. They are preserved even when
+        // finish reports an error (e.g. Qwen closed before task-finished), and
+        // the error is returned so diagnostics record the failure.
         if !pcm16_buffer.is_empty() {
             let _ = session.send_audio(&pcm16_buffer).await;
         }
-        let outcome = session.finish().await;
-        if let Ok(out) = outcome {
-            // The finish's text_parts are post-commit utterances; add them.
-            if !out.text.trim().is_empty() {
-                let end_seconds = clock.now_seconds();
-                utterances.lock().push(RealtimeUtterance {
-                    track: track.to_string(),
-                    start_seconds: last_utterance_end,
-                    end_seconds,
-                    text: out.text.trim().to_string(),
-                });
-            }
+        let outcome = {
+            let mut forward = |event: &RealtimeEvent| {
+                if let RealtimeEvent::Utterance { text } = event {
+                    let text = text.trim().to_string();
+                    if text.is_empty() {
+                        return;
+                    }
+                    let end_seconds = clock.now_seconds();
+                    let start_seconds = last_utterance_end.max(0.0);
+                    last_utterance_end = end_seconds;
+                    utterances.lock().push(RealtimeUtterance {
+                        track: track.to_string(),
+                        start_seconds,
+                        end_seconds,
+                        text,
+                    });
+                }
+            };
+            session.finish_with(&[], &mut forward).await
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(
+                track,
+                %error,
+                "meeting realtime finish failed; keeping collected utterances"
+            );
+            return Err(format!("finish: {error}"));
         }
         Ok(())
     }
@@ -2608,5 +3359,271 @@ mod two_pass_tests {
     #[tokio::test]
     async fn disconnect_never_promotes_a_partial() {
         assert!(replay(true, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn aliyun_qwen_streaming_session_round_trip_against_local_server() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |req: &Request, res: Response| {
+                    assert_eq!(req.headers()["Authorization"], "bearer test-key");
+                    Ok(res)
+                })
+                .await
+                .unwrap();
+            let run_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => text.to_string(),
+                other => panic!("expected run-task text frame, got {other:?}"),
+            };
+            let run: serde_json::Value = serde_json::from_str(&run_text).unwrap();
+            assert_eq!(run["header"]["action"], "run-task");
+            assert_eq!(run["payload"]["model"], QWEN_DEFAULT_MODEL);
+            assert_eq!(run["payload"]["parameters"]["vocabulary"]["Lumen"], 5);
+            assert_eq!(run["payload"]["parameters"]["smooth_level"], 2);
+            assert_eq!(run["payload"]["parameters"]["heartbeat"], true);
+            assert_eq!(
+                run["payload"]["parameters"]["intermediate_result_enabled"],
+                true
+            );
+            let task_id = run["header"]["task_id"].as_str().unwrap().to_string();
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "task-started", "task_id": task_id},
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let mut audio_bytes = 0usize;
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Binary(bytes) => audio_bytes += bytes.len(),
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(value["header"]["action"], "finish-task");
+                        assert_eq!(value["header"]["task_id"], task_id);
+                        assert_eq!(value["payload"]["input"], json!({}));
+                        break;
+                    }
+                    Message::Close(_) => panic!("closed before finish-task"),
+                    _ => {}
+                }
+            }
+            assert!(audio_bytes > 0, "audio frames must precede finish-task");
+            let result = |id: i64, text: &str, end: bool| {
+                json!({
+                    "header": {"event": "result-generated"},
+                    "payload": {"output": {"sentence": {
+                        "sentence_id": id,
+                        "sentence_end": end,
+                        "text": text
+                    }}}
+                })
+                .to_string()
+            };
+            ws.send(Message::Text(result(1, "你好", false)))
+                .await
+                .unwrap();
+            ws.send(Message::Text(result(1, "你好。", true)))
+                .await
+                .unwrap();
+            ws.send(Message::Text(result(2, "世界。", true)))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "task-finished"},
+                    "payload": {"output": {}, "usage": {"duration": 1}}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let (tap, chunks) = lumen_asr::live_tap();
+        let cfg = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: "test-key".into(),
+            base_url: format!("ws://{addr}"),
+            language: "zh-CN".into(),
+            hotwords: vec!["Lumen".into()],
+            qwen_smooth_level: 2,
+            ..Default::default()
+        };
+        let run = spawn_realtime_run(cfg, chunks, None);
+        tap.send(lumen_asr::LiveChunk {
+            sample_rate: 16_000,
+            samples: vec![0.25; 1600],
+        })
+        .unwrap();
+        drop(tap);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), run.finish())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.text, "你好。世界。");
+        assert_eq!(outcome.input_samples, 1600);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aliyun_qwen_close_before_task_finished_is_an_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |_req: &Request, res: Response| Ok(res))
+                    .await
+                    .unwrap();
+            let run_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => text.to_string(),
+                other => panic!("expected run-task text frame, got {other:?}"),
+            };
+            let run: serde_json::Value = serde_json::from_str(&run_text).unwrap();
+            let task_id = run["header"]["task_id"].as_str().unwrap().to_string();
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "task-started", "task_id": task_id},
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Binary(_) => {}
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(value["header"]["action"], "finish-task");
+                        break;
+                    }
+                    Message::Close(_) => panic!("closed before finish-task"),
+                    _ => {}
+                }
+            }
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "result-generated"},
+                    "payload": {"output": {"sentence": {
+                        "sentence_id": 1,
+                        "sentence_end": true,
+                        "text": "只有一半。"
+                    }}}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Close without sending task-finished: the prefix must not count
+            // as a completed transcript.
+            ws.close(None).await.unwrap();
+        });
+        let config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: "test-key".into(),
+            base_url: format!("ws://{addr}"),
+            ..Default::default()
+        };
+        let mut session = RealtimeSession::open(&config).await.expect("open");
+        session.send_audio(&[0u8; 320]).await.expect("send");
+        let error = session.finish().await.err().expect("must fail");
+        assert!(error.contains("task-finished"), "{error}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aliyun_qwen_finish_timeout_is_an_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |_req: &Request, res: Response| Ok(res))
+                    .await
+                    .unwrap();
+            let run_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => text.to_string(),
+                other => panic!("expected run-task text frame, got {other:?}"),
+            };
+            let run: serde_json::Value = serde_json::from_str(&run_text).unwrap();
+            let task_id = run["header"]["task_id"].as_str().unwrap().to_string();
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "task-started", "task_id": task_id},
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Hold the socket open without ever sending task-finished; the
+            // client's finish deadline must surface an error and close.
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: "test-key".into(),
+            base_url: format!("ws://{addr}"),
+            ..Default::default()
+        };
+        let session = RealtimeSession::open(&config).await.expect("open");
+        let error = session
+            .with_finish_timeout(Duration::from_millis(100))
+            .finish()
+            .await
+            .err()
+            .expect("must fail");
+        assert!(error.contains("timed out"), "{error}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aliyun_qwen_task_failed_before_started_surfaces_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |_req: &Request, res: Response| Ok(res))
+                    .await
+                    .unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "header": {
+                        "event": "task-failed",
+                        "error_code": "INVALID_API_KEY",
+                        "error_message": "Invalid API-key provided."
+                    },
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+        let cfg = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: "bad-key".into(),
+            base_url: format!("ws://{addr}"),
+            ..Default::default()
+        };
+        let error = RealtimeSession::open(&cfg).await.err().expect("must fail");
+        assert!(error.contains("INVALID_API_KEY"), "{error}");
+        assert!(error.contains("Invalid API-key provided."), "{error}");
+        server.await.unwrap();
     }
 }
