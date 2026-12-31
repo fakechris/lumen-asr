@@ -270,6 +270,8 @@ export const api = {
       language: string;
       realtimeEnabled: boolean;
       volcDictationMode: VolcDictationMode;
+      qwenSmoothLevel: number;
+      qwenSmoothPrompt: string;
       timeoutSecs: number;
     }>("get_asr_service_config"),
   saveAsrServiceConfig: (input: {
@@ -282,6 +284,8 @@ export const api = {
     language?: string;
     realtimeEnabled?: boolean;
     volcDictationMode?: VolcDictationMode;
+    qwenSmoothLevel?: number;
+    qwenSmoothPrompt?: string;
     timeoutSecs?: number;
   }) =>
     invoke<{
@@ -294,6 +298,8 @@ export const api = {
       language: string;
       realtimeEnabled: boolean;
       volcDictationMode: VolcDictationMode;
+      qwenSmoothLevel: number;
+      qwenSmoothPrompt: string;
       timeoutSecs: number;
     }>("save_asr_service_config", { input }),
   correctText: (text: string, instruction?: string) =>

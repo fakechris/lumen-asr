@@ -671,9 +671,15 @@ fn record_capture_signal_issue(attempt: &mut DictationAttemptRecord, issue: Capt
 
 /// Providers that transcribe in the cloud (with a local fallback on network
 /// failure).
-const CLOUD_ASR_PROVIDERS: [&str; 4] = ["openai_audio", "custom", "volcengine", "minimax"];
+const CLOUD_ASR_PROVIDERS: [&str; 5] = [
+    "openai_audio",
+    "custom",
+    "volcengine",
+    "minimax",
+    "aliyun_qwen",
+];
 /// Providers with a preset endpoint but no client yet.
-const PRESET_ONLY_ASR_PROVIDERS: [&str; 4] = ["aliyun_qwen", "soniox", "stepfun", "mimo"];
+const PRESET_ONLY_ASR_PROVIDERS: [&str; 3] = ["soniox", "stepfun", "mimo"];
 
 pub(crate) fn canonical_asr_provider(provider: &str) -> String {
     match provider.trim().to_ascii_lowercase().as_str() {
@@ -824,7 +830,9 @@ pub fn asr_status_from(state: &AppState) -> AsrStatus {
         // The keyed cloud providers need their *own* key: keyed_cloud_key_ready
         // also refuses a key left in the field for the outgoing provider when
         // the keychain could not complete a provider switch.
-        "openai_audio" | "volcengine" | "minimax" => asr_cfg.keyed_cloud_key_ready(),
+        "openai_audio" | "volcengine" | "minimax" | "aliyun_qwen" => {
+            asr_cfg.keyed_cloud_key_ready()
+        }
         // A custom endpoint may be an auth-free gateway; a base_url alone is
         // enough to try.
         "custom" => !asr_cfg.api_key.is_empty() || !asr_cfg.base_url.is_empty(),
@@ -876,6 +884,7 @@ pub(crate) fn ensure_active_asr_ready(
         "openai_audio" | "custom" => "请先完成在线 ASR 的地址与凭据配置。",
         "volcengine" => "请先在「设置 → 语音识别」填写火山引擎的 Access Token（新版控制台填 APP Key；旧版控制台还需 App ID）。",
         "minimax" => "请先在「设置 → 语音识别」填写 MiniMax 的 API Key（platform.minimaxi.com 接口密钥）。",
+        "aliyun_qwen" => "请先在「设置 → 语音识别」填写阿里云百炼（DashScope）API Key，并确认已开通 Qwen-Audio-4-ASR-Streaming。",
         _ => "当前 ASR 尚未接入可运行的识别客户端。",
     };
     Err(format!("{provider_label} 未就绪。{guidance}"))
@@ -2508,7 +2517,10 @@ async fn run_asr(
 /// Cloud providers whose endpoints always reject a request without a key.
 /// `custom` is deliberately absent: a user-entered gateway may be auth-free.
 fn cloud_asr_requires_key(provider: &str) -> bool {
-    matches!(provider, "openai_audio" | "minimax" | "volcengine")
+    matches!(
+        provider,
+        "openai_audio" | "minimax" | "volcengine" | "aliyun_qwen"
+    )
 }
 
 /// One bounded keychain retry (the store caps reads at 3 s) for the ASR key.
@@ -2678,7 +2690,13 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
         base_url: asr_cfg.base_url.clone(),
         language: asr_cfg.language.clone(),
         hotwords,
-        model: String::new(),
+        model: if provider == "aliyun_qwen" {
+            asr_cfg.model.clone()
+        } else {
+            String::new()
+        },
+        qwen_smooth_level: asr_cfg.qwen_smooth_level,
+        qwen_smooth_prompt: asr_cfg.qwen_smooth_prompt.clone(),
     };
     // Live partial preview: the capsule shows the streaming text while the
     // key is still held. No AppHandle (e.g. headless paths) → no preview.
@@ -3132,6 +3150,25 @@ pub(crate) fn build_cloud_asr_engine(
                 language: asr_cfg.language.clone(),
                 timeout,
                 ..MinimaxAsrConfig::default()
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(Arc::new(eng))
+        }
+        "aliyun_qwen" => {
+            use crate::aliyun_qwen_asr::{AliyunQwenAsr, AliyunQwenAsrConfig};
+            let eng = AliyunQwenAsr::new(AliyunQwenAsrConfig {
+                base_url: if asr_cfg.base_url.trim().is_empty() {
+                    crate::realtime_asr::QWEN_DEFAULT_ENDPOINT.into()
+                } else {
+                    asr_cfg.base_url.clone()
+                },
+                api_key: asr_cfg.api_key.clone(),
+                model: asr_cfg.model.clone(),
+                language: asr_cfg.language.clone(),
+                timeout,
+                smooth_level: asr_cfg.qwen_smooth_level,
+                smooth_prompt: asr_cfg.qwen_smooth_prompt.clone(),
+                ..AliyunQwenAsrConfig::default()
             })
             .map_err(|e| e.to_string())?;
             Ok(Arc::new(eng))

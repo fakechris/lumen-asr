@@ -118,6 +118,10 @@ pub struct AsrServiceStatus {
     pub language: String,
     pub realtime_enabled: bool,
     pub volc_dictation_mode: crate::config::VolcDictationMode,
+    /// Qwen-Audio-4 streaming polish level: 0 off, 1–4 smooth_level.
+    pub qwen_smooth_level: u8,
+    /// Qwen-Audio-4 streaming polish prompt (non-empty overrides level).
+    pub qwen_smooth_prompt: String,
     pub timeout_secs: u64,
 }
 
@@ -133,6 +137,8 @@ pub struct AsrServiceInput {
     pub language: Option<String>,
     pub realtime_enabled: Option<bool>,
     pub volc_dictation_mode: Option<crate::config::VolcDictationMode>,
+    pub qwen_smooth_level: Option<u8>,
+    pub qwen_smooth_prompt: Option<String>,
     pub timeout_secs: Option<u64>,
 }
 
@@ -153,6 +159,8 @@ pub fn get_asr_service_config(state: State<'_, AppState>) -> Result<AsrServiceSt
         language: cfg.asr.language.clone(),
         realtime_enabled: cfg.asr.realtime_enabled,
         volc_dictation_mode: cfg.asr.volc_dictation_mode,
+        qwen_smooth_level: cfg.asr.qwen_smooth_level,
+        qwen_smooth_prompt: cfg.asr.qwen_smooth_prompt.clone(),
         timeout_secs: cfg.asr.timeout_secs,
     })
 }
@@ -203,6 +211,12 @@ pub fn save_asr_service_config(
     if let Some(mode) = input.volc_dictation_mode {
         guard.asr.volc_dictation_mode = mode;
     }
+    if let Some(level) = input.qwen_smooth_level {
+        guard.asr.qwen_smooth_level = level.min(4);
+    }
+    if let Some(prompt) = input.qwen_smooth_prompt {
+        guard.asr.qwen_smooth_prompt = prompt.trim().to_string();
+    }
     if let Some(v) = input.realtime_enabled {
         // The toggle is only meaningful for providers with realtime support;
         // enabling it elsewhere is stored but inert (the UI greys it out).
@@ -224,6 +238,8 @@ pub fn save_asr_service_config(
         language: guard.asr.language.clone(),
         realtime_enabled: guard.asr.realtime_enabled,
         volc_dictation_mode: guard.asr.volc_dictation_mode,
+        qwen_smooth_level: guard.asr.qwen_smooth_level,
+        qwen_smooth_prompt: guard.asr.qwen_smooth_prompt.clone(),
         timeout_secs: guard.asr.timeout_secs,
     };
     drop(guard);

@@ -300,6 +300,10 @@ pub enum VolcDictationMode {
     Adaptive,
 }
 
+fn default_qwen_smooth_level() -> u8 {
+    2
+}
+
 /// ASR provider selection across local and cloud transcription engines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -335,6 +339,13 @@ pub struct AsrServiceConfig {
     pub realtime_enabled: bool,
     #[serde(default)]
     pub volc_dictation_mode: VolcDictationMode,
+    /// Qwen-Audio-4-ASR-Streaming 文本润色：`0` 关闭（disfluency_removal_enabled=false），
+    /// `1..=4` 对应 `smooth_level`。`qwen_smooth_prompt` 非空时以提示词为准，
+    /// 两者不会同时下发（服务端会拒绝非空等级 + 非空白提示词的组合）。
+    #[serde(default = "default_qwen_smooth_level")]
+    pub qwen_smooth_level: u8,
+    #[serde(default)]
+    pub qwen_smooth_prompt: String,
     pub timeout_secs: u64,
     /// Schema version of the ASR key keychain scoping. `0` = pre-scoping
     /// (single `asr-api-key` item shared by every provider) — the loader
@@ -372,6 +383,8 @@ impl Default for AsrServiceConfig {
             language: String::new(),
             realtime_enabled: false,
             volc_dictation_mode: VolcDictationMode::Legacy,
+            qwen_smooth_level: 2,
+            qwen_smooth_prompt: String::new(),
             timeout_secs: 120,
             key_slot_version: 0,
             api_key_provider: String::new(),
@@ -390,7 +403,7 @@ impl AsrServiceConfig {
     pub fn keyed_cloud_provider(&self) -> bool {
         matches!(
             self.provider_id().as_str(),
-            "openai_audio" | "minimax" | "volcengine"
+            "openai_audio" | "minimax" | "volcengine" | "aliyun_qwen"
         )
     }
 
@@ -2599,6 +2612,31 @@ timeout_secs = 60
         recovered.asr.adopt_recovered_key("sk-back".into());
         assert_eq!(recovered.asr.api_key_provider, "minimax");
         assert!(recovered.asr.keyed_cloud_key_ready());
+    }
+
+    #[test]
+    fn aliyun_qwen_is_keyed_and_uses_polish_defaults() {
+        let cfg: AppConfig =
+            toml::from_str("[asr]\nprovider = 'aliyun_qwen'\napi_key = 'sk-qwen'\n").unwrap();
+        assert_eq!(cfg.asr.qwen_smooth_level, 2);
+        assert!(cfg.asr.qwen_smooth_prompt.is_empty());
+        assert!(cfg.asr.keyed_cloud_provider());
+        assert!(cfg.asr.keyed_cloud_key_ready());
+
+        let mut foreign = cfg.clone();
+        foreign.asr.api_key_provider = "volcengine".into();
+        assert!(!foreign.asr.keyed_cloud_key_ready());
+
+        let mut switched = AppConfig::default();
+        switched.asr.provider = "openai_audio".into();
+        switched.asr.base_url = "https://api.openai.com/v1".into();
+        switched.asr.model = "gpt-transcribe".into();
+        switched.apply_asr_preset_defaults("aliyun_qwen");
+        assert_eq!(
+            switched.asr.base_url,
+            "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+        );
+        assert_eq!(switched.asr.model, "qwen-audio-4-asr-streaming");
     }
 
     #[test]

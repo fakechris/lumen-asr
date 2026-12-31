@@ -1,3 +1,4 @@
+mod aliyun_qwen_asr;
 mod app_notifications;
 mod asr_models;
 mod asr_prewarm;
