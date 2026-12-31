@@ -459,18 +459,29 @@ impl EditLearningEngine {
     ) -> Result<(), EngineError> {
         let mut pending = self.transition.lock().await;
         let key = surface.descriptor().surface_key.clone();
-        // Reject a moved target before disturbing the previous observation.
-        // Recheck immediately before delivery after any transition wait.
-        self.prepare_surface(&surface).await?;
-        pending.remove(&key);
-        if !self
-            .stop_sessions_for_surface(surface.descriptor(), STOP_ALREADY_INSERTED_SAME_SURFACE)
-            .await
-        {
-            self.metrics
-                .surface_transition_timeouts
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(EngineError::SurfaceTransitionTimeout);
+        // Registration also holds transition. With no prior observer there
+        // is nothing to invalidate or wait for before the delivery check.
+        let surface_hash = hash_text(&key);
+        let previous = pending.contains_key(&key)
+            || self
+                .active
+                .lock()
+                .expect("edit-learning active-session lock poisoned")
+                .values()
+                .any(|session| session.surface_key_hash == surface_hash);
+        if previous {
+            // A moved target must leave the previous observer intact.
+            self.prepare_surface(&surface).await?;
+            pending.remove(&key);
+            if !self
+                .stop_sessions_for_surface(surface.descriptor(), STOP_ALREADY_INSERTED_SAME_SURFACE)
+                .await
+            {
+                self.metrics
+                    .surface_transition_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(EngineError::SurfaceTransitionTimeout);
+            }
         }
         self.prepare_surface(&surface).await?;
         let outcome = executor
@@ -2454,6 +2465,7 @@ mod tests {
     }
 
     struct SlowPane {
+        checks: AtomicU64,
         inner: Arc<StaticSurface>,
         reads: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -2461,6 +2473,11 @@ mod tests {
 
     #[async_trait]
     impl SurfaceReservation for SlowPane {
+        async fn prepare_insertion(&self) -> Result<(), SurfaceError> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
         fn descriptor(&self) -> &SurfaceDescriptor {
             self.inner.descriptor()
         }
@@ -2479,6 +2496,7 @@ mod tests {
             fast_config(),
         ));
         let pane = Arc::new(SlowPane {
+            checks: Default::default(),
             inner: surface("slow-pane"),
             reads: Default::default(),
             release: Default::default(),
@@ -2499,14 +2517,17 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(1), async {
             paste("first").await.unwrap();
+            assert_eq!(pane.checks.load(Ordering::Relaxed), 1);
             pane.reads.notified().await;
             paste(" second").await.unwrap();
+            assert_eq!(pane.checks.load(Ordering::Relaxed), 3);
             pane.reads.notified().await;
             assert_eq!(engine.observability().sessions_started, 0);
             pane.release.notify_waiters();
             pane.reads.notified().await; // second session polling, first must be discarded
             assert_eq!(engine.observability().sessions_started, 1);
             paste(" third").await.unwrap();
+            assert_eq!(pane.checks.load(Ordering::Relaxed), 5);
             assert_eq!(engine.observability().same_surface_sessions_finalized, 1);
             assert_eq!(&*pane.inner.text.lock(), "first second third");
         })

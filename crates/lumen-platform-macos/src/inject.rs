@@ -153,6 +153,7 @@ fn paste_with_restore_sync(
     let field = FocusedField::capture();
     let current = crate::frontmost_target_native().and_then(|app| app.process_id);
     let route = paste_route(target, current, field.as_ref().and_then(FocusedField::pid));
+    let (route, single_dispatch) = dispatch_policy(route, target, selection.is_some(), is_electron);
     if matches!(route, Some(PasteRoute::Hid)) {
         thread::sleep(Duration::from_millis(40).saturating_sub(written.elapsed()));
     }
@@ -198,7 +199,7 @@ fn paste_with_restore_sync(
 
     if let Some(field) = field.as_ref() {
         // A replacement must never dispatch a second paste.
-        let mut retried = selection.is_some();
+        let mut retried = single_dispatch;
         loop {
             let (landing, confirmed) = await_landing(field, text);
             receipt.confirmed = confirmed;
@@ -241,7 +242,7 @@ fn paste_with_restore_sync(
                     // Restoring now would erase the only copy of the dictation
                     // outside our history; the user can paste it by hand.
                     return Err(InjectError::NotLanded(
-                        "focused field unchanged after paste and one retry".into(),
+                        "focused field unchanged after paste".into(),
                     ));
                 }
             }
@@ -536,6 +537,70 @@ fn paste_route(
         Some(pid) if pid > 0 && Some(pid as u32) == current => Some(PasteRoute::Pid(pid)),
         _ => Some(PasteRoute::Hid),
     }
+}
+
+// A browser shell can own the AX element while routing keyboard input
+// through a renderer. Use normal keyboard delivery once, only for a
+// verified foreground PID. Delayed renderer updates make repeats unsafe.
+fn dispatch_policy(
+    route: Option<PasteRoute>,
+    target: Option<u32>,
+    replacing: bool,
+    browser_shell: impl FnOnce(i32) -> bool,
+) -> (Option<PasteRoute>, bool) {
+    if !replacing {
+        if let Some(PasteRoute::Pid(pid)) = route {
+            if target == Some(pid as u32) && browser_shell(pid) {
+                return (Some(PasteRoute::Hid), true);
+            }
+        }
+    }
+    (route, replacing)
+}
+
+#[cfg(target_os = "macos")]
+fn is_electron(pid: i32) -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .filter(|app| app.processIdentifier() == pid)
+        .and_then(|app| app.bundleURL())
+        .and_then(|url| url.path())
+        .is_some_and(|path| {
+            std::path::Path::new(&path.to_string())
+                .join("Contents/Frameworks/Electron Framework.framework")
+                .is_dir()
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_electron(_: i32) -> bool {
+    false
+}
+
+#[test]
+fn browser_keyboard_delivery_requires_verified_target_and_never_repeats() {
+    use PasteRoute::*;
+    let route = Some(Pid(4));
+    assert!(matches!(
+        dispatch_policy(route, Some(4), false, |_| true),
+        (Some(Hid), true)
+    ));
+    assert!(matches!(
+        dispatch_policy(route, Some(4), true, |_| true),
+        (Some(Pid(4)), true)
+    ));
+    assert!(matches!(
+        dispatch_policy(route, Some(4), false, |_| false),
+        (Some(Pid(4)), false)
+    ));
+    assert!(matches!(
+        dispatch_policy(None, Some(4), false, |_| panic!()),
+        (None, _)
+    ));
+    assert!(matches!(
+        dispatch_policy(route, None, false, |_| panic!()),
+        (Some(Pid(4)), _)
+    ));
 }
 
 /// Simulate ⌘V via CGEvent (requires Accessibility).

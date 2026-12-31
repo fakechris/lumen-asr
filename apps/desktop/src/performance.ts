@@ -21,6 +21,10 @@ export type Sample = {
     after_inject_ms: Reading;
     text_ready_ms: Reading;
     stream: null | {
+      recorded_samples?: Reading;
+      queued_samples?: Reading;
+      peak_buffer_units?: Reading;
+      queue_overflow?: boolean | null;
       batch_fallback?: boolean;
       two_pass: boolean;
       incremental: boolean;
@@ -34,6 +38,7 @@ export type Sample = {
       finish_ms: Reading;
     };
     ai: {
+      revision_reuse?: "full" | "prefix" | "miss" | null;
       requests: number;
       before_stop: number;
       final_budget_ms: Reading;
@@ -132,4 +137,22 @@ export function buckets(rows: Sample[], end: number, hours: number) {
     bins[Math.min(count - 1, Math.floor((time - start) / span))].rows.push(row);
   }
   return { bins, span };
+}
+
+export const reuseLabels = { full: "整段复用", prefix: "前缀复用", miss: "未复用" };
+export const revisionMetrics: Metric[] = (["full", "prefix", "miss"] as const).map((kind, i) => ({
+  label: reuseLabels[kind],
+  color: [green, blue, orange][i],
+  read: (row: Sample) => {
+    const value = row.timing?.ai.revision_reuse;
+    return value == null ? null : Number(value === kind);
+  },
+}));
+
+export function audioQueue(row: Sample) {
+  const s = row.timing?.stream;
+  if (s?.queued_samples == null || s.recorded_samples == null) return null;
+  const difference = s.recorded_samples - s.queued_samples;
+  const status = s.queue_overflow ? "缓冲溢出" : difference === 0 ? "采样数一致" : "采样数差 " + difference;
+  return "实时入队 " + s.queued_samples + " / 录音 " + s.recorded_samples + " · " + status;
 }

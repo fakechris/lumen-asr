@@ -17,6 +17,7 @@ mod corrector_svc;
 mod detection_stats;
 mod dictation;
 mod dictation_audio;
+mod dictation_feed;
 mod dictionary_budget;
 mod edit_learning_runtime;
 mod eval_cmd;

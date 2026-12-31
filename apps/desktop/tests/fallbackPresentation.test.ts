@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   copyToastLabel,
+  recoverySessionId,
   correctorFallbackKeptText,
   correctorFallbackNotice,
   correctorFallbackReasonLabel,
@@ -105,5 +106,15 @@ test("labels hyphenated rejection reasons from the backend", () => {
     const detail = correctorFallbackReasonLabel(key.replace(/-/g, "_"));
     assert.equal(correctorFallbackReasonLabel(key), detail);
     assert.ok(correctorFallbackReasonLabel("tail_" + key).includes(detail));
+  }
+});
+
+test("recovery links only a saved failed delivery, never an intentional copy or uncertain selection", () => {
+  for (const notice of [PASTE_NOT_LANDED_NOTICE, "目标应用已切换，已复制到剪贴板", "无法确认当前输入目标，已复制到剪贴板", "未能插入，也无法写入剪贴板。"]) {
+    assert.equal(recoverySessionId("a", notice), "a");
+    assert.equal(recoverySessionId(undefined, notice), null);
+  }
+  for (const notice of [null, "已复制", "已发送改写，请检查选区", "未替换，请检查选区和校对设置"]) {
+    assert.equal(recoverySessionId("a", notice), null);
   }
 });

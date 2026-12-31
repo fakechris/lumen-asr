@@ -1347,6 +1347,12 @@ impl StreamClock {
     pub(crate) fn capture_started(&self) {
         self.samples.lock().capture_start = Some(std::time::Instant::now());
     }
+    pub(super) fn feed_finished(&self, samples: usize, peak: usize, overflow: bool) {
+        let mut state = self.samples.lock();
+        state.data.queued_samples = Some(samples as u64);
+        state.data.peak_buffer_units = Some(peak as u64);
+        state.data.queue_overflow = Some(overflow);
+    }
     fn update(&self) {
         let ms = self.start.elapsed().as_millis() as u64;
         let mut s = self.samples.lock();
@@ -1520,25 +1526,7 @@ async fn run_pump(
     collected: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     on_partial: PartialSink,
 ) -> Result<RealtimeOutcome, String> {
-    // Bridge the blocking std tap onto the async runtime with a dedicated
-    // thread, so the pump never blocks a Tokio worker on recv_timeout for
-    // the length of the recording.
-    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<lumen_asr::LiveChunk>(64);
-    // On connection failure the capture tap may still be live. Let the
-    // bridge exit independently without blocking a runtime worker on join.
-    std::thread::spawn(move || {
-        while !chunk_tx.is_closed() {
-            match tap.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(chunk) => {
-                    if chunk_tx.blocking_send(chunk).is_err() {
-                        break;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
+    let mut chunk_rx = crate::dictation_feed::Feed::start(tap, config.clock.clone());
     run_pump_inner(
         config,
         &mut chunk_rx,
@@ -1644,7 +1632,7 @@ fn offer_preview(text: &str, sender: &tokio::sync::watch::Sender<Snapshot>, rele
 
 async fn run_pump_inner(
     config: RealtimeConfig,
-    chunk_rx: &mut tokio::sync::mpsc::Receiver<lumen_asr::LiveChunk>,
+    chunk_rx: &mut crate::dictation_feed::Feed,
     end: &mut tokio::sync::oneshot::Receiver<()>,
     partial: std::sync::Arc<parking_lot::Mutex<String>>,
     collected: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
@@ -1670,7 +1658,7 @@ async fn run_pump_inner(
         .filter(|_| config.two_pass && config.preview_on_pause);
     loop {
         tokio::select! {
-            chunk = chunk_rx.recv() => match chunk {
+            chunk = chunk_rx.recv() => match chunk? {
                 Some(chunk) => {
                     input_samples += chunk.samples.len();
                     if chunk.sample_rate > 0 {

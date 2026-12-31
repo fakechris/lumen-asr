@@ -2,6 +2,7 @@
 //! contribute a prefix. Pause previews are opt-in and checked against the final.
 use crate::config::{AppConfig, VolcDictationMode};
 use crate::corrector_svc::{run_identity, run_with_turn, CorrectorRunIdentity, DictationTurn};
+use lumen_core::performance::RevisionReuse;
 use lumen_corrector::{CorrectOutcome, CorrectorFallbackReason};
 use lumen_prompts::IntentSpec;
 use std::sync::Arc;
@@ -50,6 +51,9 @@ struct Checked {
 #[derive(Clone, Default)]
 struct Cache {
     confirmed: Option<Arc<Checked>>,
+    // Only the direct parent of the last accepted turn. An explicit
+    // correction can reopen that turn without rewriting the whole session.
+    parent: Option<Arc<Checked>>,
     draft: Option<Arc<Checked>>,
     // Short alternatives may reappear in the final after a late ASR rewrite.
     // They may only satisfy exact matches, never supply a prefix.
@@ -73,6 +77,9 @@ fn repair_cue(text: &str) -> bool {
         "不对",
         "等一下",
         "取消刚才",
+        "上一句",
+        "前面说的",
+        "刚才说的",
         "我改一下",
         "不是",
         "说错",
@@ -260,6 +267,7 @@ impl Cache {
             .filter(|r| r.refused_output());
         raw.turn_start = 0;
         raw.output_start = 0;
+        self.parent = None;
         self.confirmed = Some(Arc::new(raw));
     }
 
@@ -313,23 +321,39 @@ impl Cache {
 
     fn split<'a>(&self, text: &'a str) -> Option<(&Checked, &'a str)> {
         let item = self.confirmed.as_deref()?;
-        let tail = text.strip_prefix(&item.source)?;
-        let last = item
-            .source
-            .trim_end_matches(['。', '！', '？', '!', '?', '.']);
-        if !sentence_end(&item.source)
-            || !sentence_end(&item.answer.result.text)
-            || tail.trim().is_empty()
-            || repair_cue(tail)
-            || ["不对", "不是", "改成", "no", "sorry", "i mean"]
-                .iter()
-                .any(|cue| last.ends_with(cue))
-            || (item.source.ends_with('.') && !tail.starts_with(char::is_whitespace))
+        if let Some(tail) = eligible_tail(&item.source, &item.answer.result.text, text) {
+            return Some((item, tail));
+        }
+        let correction = text
+            .strip_prefix(&item.source)?
+            .trim_start_matches(|c: char| c.is_whitespace() || "嗯啊呃，,。…".contains(c));
+        if !["不对", "说错了", "上一句改成", "上一句改为"]
+            .iter()
+            .any(|cue| correction.starts_with(cue))
         {
             return None;
         }
-        Some((item, tail))
+        let parent = self.parent.as_deref()?;
+        let tail = eligible_tail(&parent.source, &parent.answer.result.text, text)?;
+        (tail.len() <= MAX_TURN_BYTES).then_some((parent, tail))
     }
+}
+
+fn eligible_tail<'a>(source: &str, output: &str, text: &'a str) -> Option<&'a str> {
+    let tail = text.strip_prefix(source)?;
+    let last = source.trim_end_matches(['。', '！', '？', '!', '?', '.']);
+    if !sentence_end(source)
+        || !sentence_end(output)
+        || tail.trim().is_empty()
+        || repair_cue(tail)
+        || ["不对", "不是", "改成", "no", "sorry", "i mean"]
+            .iter()
+            .any(|cue| last.ends_with(cue))
+        || (source.ends_with('.') && !tail.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+    Some(tail)
 }
 
 async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
@@ -594,6 +618,13 @@ impl Revision {
                     cache.draft = cache.draft.take().filter(|draft| {
                         draft.source.len() > text.len() && draft.source.starts_with(text)
                     });
+                    cache.parent = cache.confirmed.take().filter(|previous| {
+                        previous.answer.result.model_applied
+                            && checked.turn_start > 0
+                            && checked.source[..checked.turn_start].trim_end() == previous.source
+                            && checked.answer.result.text[..checked.output_start].trim_end()
+                                == previous.answer.result.text
+                    });
                     cache.confirmed = Some(checked);
                 }
                 if results.send(cache.clone()).is_err() || requests >= limit {
@@ -648,11 +679,21 @@ impl Revision {
             FINAL_BUDGET
         };
         self.meter.final_budget(remaining);
+        self.meter.revision_reuse(RevisionReuse::Miss);
+        let timeout_answer = |cache: &Cache| {
+            let answer = cache.timed_out(text);
+            if answer.result.model_applied {
+                self.meter.revision_reuse(RevisionReuse::Prefix);
+            }
+            answer
+        };
         if remaining.is_zero() {
             let cache = self.output.borrow();
-            return cache
-                .reusable(text)
-                .map_or_else(|| cache.timed_out(text), |hit| hit.answer.clone());
+            if let Some(hit) = cache.reusable(text) {
+                self.meter.revision_reuse(RevisionReuse::Full);
+                return hit.answer.clone();
+            }
+            return timeout_answer(&cache);
         }
         // The latest queued snapshot can match the final even though the
         // single worker is blocked on a different, obsolete preview. Never
@@ -688,11 +729,22 @@ impl Revision {
                             || (adaptive && patch_word(preview, preview, phrase).is_some())
                     })
                 }));
+        // Give an already running confirmed sentence a small part of the
+        // existing budget. Never wait behind a queued or speculative prefix.
+        let wait_prefix = adaptive
+            && !pending
+            && !candidate.preview
+            && self.active.borrow().is_some()
+            && eligible_tail(&source, &source, text).is_some()
+            && self.output.borrow().split(text).is_none();
         let request = async {
+            let deadline =
+                tokio::time::Instant::now() + (remaining / 5).min(Duration::from_millis(120));
             loop {
                 let ready = {
                     let cache = self.output.borrow_and_update();
                     if let Some(hit) = cache.reusable(text) {
+                        self.meter.revision_reuse(RevisionReuse::Full);
                         tracing::debug!("reused checked dictation revision");
                         return hit.answer.clone();
                     }
@@ -706,6 +758,7 @@ impl Revision {
                                 && item.answer.result.fallback_reason.is_some()
                                 && item.answer.result.text != text
                         }) {
+                            self.meter.revision_reuse(RevisionReuse::Prefix);
                             let mut answer = item.answer.clone();
                             answer.result.model_applied = true;
                             return answer;
@@ -724,7 +777,17 @@ impl Revision {
                             .iter()
                             .any(|entry| entry.as_ref().is_some_and(|item| item.source == source))
                 };
-                if !pending || ready || self.output.changed().await.is_err() {
+                if ready {
+                    break;
+                }
+                if wait_prefix {
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, self.output.changed()).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                } else if !pending || self.output.changed().await.is_err() {
                     break;
                 }
             }
@@ -736,11 +799,14 @@ impl Revision {
                 final_bytes = text.len(),
                 "dictation correction completed"
             );
+            if result.turn_start > 0 && result.answer.result.model_applied {
+                self.meter.revision_reuse(RevisionReuse::Prefix);
+            }
             result.answer
         };
         let mut answer = match tokio::time::timeout(remaining, request).await {
             Ok(answer) => answer,
-            Err(_) if adaptive => return self.output.borrow().timed_out(text),
+            Err(_) if adaptive => return timeout_answer(&self.output.borrow()),
             Err(_) => {
                 let mut result = lumen_corrector::preprocess_only(text, &Default::default());
                 result.fallback_reason = Some(CorrectorFallbackReason::Timeout);
@@ -754,6 +820,7 @@ impl Revision {
                     .fallback_reason
                     .and_then(|reason| self.output.borrow().partial(text, reason))
                 {
+                    self.meter.revision_reuse(RevisionReuse::Prefix);
                     return partial;
                 }
             }
@@ -859,12 +926,32 @@ mod tests {
             .await;
         assert_eq!(server.await.unwrap().len(), 2);
         let m = meter.snapshot();
+        assert_eq!(m.revision_reuse, Some(RevisionReuse::Prefix));
         assert_eq!((m.before_stop, m.requests, m.responses), (1, 2, 2));
         assert_eq!((m.input_tokens, m.output_tokens), (Some(18), Some(4)));
         assert_eq!(
             m.final_budget_ms,
             Some((FINAL_BUDGET.as_millis() - 300) as u64)
         );
+    }
+
+    #[tokio::test]
+    async fn active_sentence_finishes_before_correcting_only_the_tail() {
+        let (mut cfg, server) = mock(vec!["准备好了。", "收到。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        let meter = worker.meter.clone();
+        worker.sender().send_replace("嗯，准备好了。".into());
+        tokio::time::timeout(Duration::from_secs(3), worker.active.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(worker.active.borrow().is_some());
+        let answer = worker.finish(&cfg, "嗯，准备好了。收到。").await;
+        assert_eq!(answer.result.text, "准备好了。收到。");
+        assert_eq!(meter.snapshot().revision_reuse, Some(RevisionReuse::Prefix));
+        assert_eq!(server.await.unwrap().len(), 2);
+        assert!(eligible_tail("收到。", "收到。", "收到。不对，取消。").is_none());
     }
 
     #[tokio::test]
@@ -876,7 +963,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let meter = worker.meter.clone();
         let answer = worker.finish(&cfg, "明天开会").await;
+        assert_eq!(meter.snapshot().revision_reuse, Some(RevisionReuse::Full));
         assert!(answer.result.model_applied);
         assert_eq!(answer.result.text, "明天开会。");
         assert_eq!(server.await.unwrap().len(), 1);
@@ -1010,6 +1099,37 @@ mod tests {
         assert_eq!(last[2]["role"], "assistant");
         assert_eq!(last[2]["content"], "请带电脑。");
         assert_eq!(last[3]["content"], "下午 3 点见");
+    }
+
+    #[tokio::test]
+    async fn immediate_repair_reopens_the_last_turn_and_preserves_earlier_edits() {
+        let (mut cfg, server) =
+            mock(vec!["会议结束。", "周二见。", "周二见。不对，周五见。"]).await;
+        cfg.asr.volc_dictation_mode = VolcDictationMode::Adaptive;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "嗯，会议结束。", false).await;
+        submit(&mut worker, "嗯，会议结束。周二见。", false).await;
+        let cache = worker.output.borrow().clone();
+        let text = "嗯，会议结束。周二见。不对，周五见。";
+        assert_eq!(cache.split(text).unwrap().1, "周二见。不对，周五见。");
+        assert!(cache
+            .split("嗯，会议结束。周二见。取消刚才的安排。")
+            .is_none());
+        assert!(cache
+            .split("嗯，会议结束。周一见。不对，周五见。")
+            .is_none());
+        assert_eq!(
+            cache.timed_out(text).result.text,
+            "会议结束。周二见。不对，周五见。"
+        );
+        let answer = worker.finish(&cfg, text).await;
+        assert_eq!(answer.result.text, "会议结束。周二见。不对，周五见。");
+        let requests = server.await.unwrap();
+        let last: serde_json::Value = serde_json::from_str(requests.last().unwrap()).unwrap();
+        assert_eq!(
+            last.as_array().unwrap().last().unwrap()["content"],
+            "周二见。不对，周五见。"
+        );
     }
 
     #[tokio::test]

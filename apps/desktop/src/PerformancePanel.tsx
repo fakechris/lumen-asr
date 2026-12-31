@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import {
   ai,
+  audioQueue,
+  revisionMetrics,
+  reuseLabels,
   buckets,
   corrected,
   delivery,
@@ -49,12 +52,14 @@ function Trend({
   series,
   stat,
   note,
+  unit,
 }: {
   title: string;
   metrics: Metric[];
   series: Series;
   stat: Stat;
   note: string;
+  unit?: string;
 }) {
   const { bins, span } = series;
   const [hover, setHover] = useState<number | null>(null);
@@ -81,7 +86,7 @@ function Trend({
       <header>
         <strong>{title}</strong>
         <small>
-          {stat} · {stat === "总和" ? "tokens" : "ms"}
+          {stat} · {unit ?? (stat === "总和" ? "tokens" : "ms")}
         </small>
       </header>
       <div className="perf-keys">
@@ -224,8 +229,10 @@ function Recent({ rows }: { rows: Sample[] }) {
                   松键前 AI 请求 {number(a?.before_stop)} 次 · 松键后{" "}
                   {number(a ? a.requests - a.before_stop : null)} 次 · 最终等待上限{" "}
                   {number(a?.final_budget_ms)} ms
+                  {a?.revision_reuse && " · " + reuseLabels[a.revision_reuse]}
                 </p>
                 <p>
+                  {audioQueue(r) && audioQueue(r) + " · "}
                   预览更新 {number(r.timing?.stream?.updates)} 次 · 滞后采样{" "}
                   {number(r.timing?.stream?.lag_samples)} 次 · AI 请求 {number(a?.requests)} 次 · 有效响应{" "}
                   {number(a?.responses)} 次 · 双向用量回报 {number(a?.usage_reports)} 次
@@ -387,6 +394,14 @@ function Charts({ rows, end, hours, stat }: { rows: Sample[]; end: number; hours
         series={series}
         stat={stat}
         note="响应头、首次可用正文从各自请求发出时算起。非流式接口整段返回，无法测到模型首 token。单次平均只计收到的响应。"
+      />
+      <Trend
+        title="增量修正复用"
+        metrics={revisionMetrics}
+        series={series}
+        stat="总和"
+        unit="次"
+        note="每次进入增量收尾的听写计一次。整段复用无需再次请求，前缀复用保留已检查的部分。缺少记录的历史听写不计入。"
       />
       <Trend
         title="文字就绪与写入"

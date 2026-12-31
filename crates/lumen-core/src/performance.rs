@@ -17,6 +17,10 @@ pub struct DictationTiming {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamTiming {
+    pub recorded_samples: Option<u64>,
+    pub queued_samples: Option<u64>,
+    pub peak_buffer_units: Option<u64>,
+    pub queue_overflow: Option<bool>,
     pub batch_fallback: bool,
     pub two_pass: bool,
     pub pause_preview: bool,
@@ -33,6 +37,7 @@ pub struct StreamTiming {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiTiming {
+    pub revision_reuse: Option<RevisionReuse>,
     pub requests: u32,
     pub before_stop: u32,
     pub final_budget_ms: Option<u64>,
@@ -43,4 +48,12 @@ pub struct AiTiming {
     pub usage_reports: u32,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionReuse {
+    Full,
+    Prefix,
+    Miss,
 }

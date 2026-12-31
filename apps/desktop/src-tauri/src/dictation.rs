@@ -2596,6 +2596,7 @@ async fn finish_realtime(
     };
     let elapsed = elapsed_ms(started);
     let mut stream = clock.snapshot();
+    stream.recorded_samples = Some(recorded_samples as u64);
     stream.finish_ms = Some(elapsed);
     stream.batch_fallback = !matches!(&outcome, Ok(out) if !out.text.trim().is_empty());
     attempt
