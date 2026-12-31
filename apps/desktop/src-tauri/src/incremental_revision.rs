@@ -375,7 +375,12 @@ fn eligible_tail<'a>(source: &str, output: &str, text: &'a str) -> Option<&'a st
     Some(tail)
 }
 
-async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
+async fn revise(
+    config: &AppConfig,
+    text: &str,
+    cache: &Cache,
+    vocabulary: &[lumen_dictionary::DictionaryEntry],
+) -> Checked {
     let split = cache.split(text);
     let (turn_start, output_start, turn, previous) = match split {
         Some((item, tail)) => {
@@ -393,10 +398,11 @@ async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
         }
         None => (0, 0, text, None),
     };
+    let entries = crate::speech_tools::turn_entries(vocabulary, turn);
     let mut answer = run_with_turn(
         config,
         turn,
-        &[],
+        &entries,
         IntentSpec::Default,
         None,
         Some(DictationTurn { previous }),
@@ -406,7 +412,9 @@ async fn revise(config: &AppConfig, text: &str, cache: &Cache) -> Checked {
         let revised = answer.result.text.trim();
         let echo = previous
             .is_some_and(|(_, prior)| revised.starts_with(prior) && !turn.starts_with(prior));
-        let check = if echo {
+        let check = if !crate::speech_tools::preserves_names(turn, revised, &entries) {
+            Err(CorrectorFallbackReason::ContextProtectedTokenMismatch)
+        } else if echo {
             Err(CorrectorFallbackReason::ContextIntegrityRejected)
         } else {
             lumen_corrector::validate_context_integrity(turn, revised)
@@ -440,6 +448,7 @@ pub(crate) struct Revision {
     task: tokio::task::JoinHandle<()>,
     identity: CorrectorRunIdentity,
     snapshot: Arc<AppConfig>,
+    vocabulary: Arc<Vec<lumen_dictionary::DictionaryEntry>>,
 }
 impl Drop for Revision {
     fn drop(&mut self) {
@@ -459,7 +468,16 @@ fn enabled(config: &AppConfig, intent: &IntentSpec) -> bool {
 }
 
 impl Revision {
+    #[cfg(test)]
     pub fn start(config: AppConfig, intent: &IntentSpec) -> Option<Self> {
+        Self::with_vocabulary(config, intent, Default::default())
+    }
+    pub fn with_vocabulary(
+        config: AppConfig,
+        intent: &IntentSpec,
+        vocabulary: Arc<Vec<lumen_dictionary::DictionaryEntry>>,
+    ) -> Option<Self> {
+        let early = vocabulary.clone();
         if !enabled(&config, intent) {
             return None;
         }
@@ -594,7 +612,9 @@ impl Revision {
                     last_requested_bytes = text.len();
                     last_request = tokio::time::Instant::now();
                     running.send_replace(Some(input.clone()));
-                    let checked = preview_meter.scope(revise(&config, text, &cache)).await;
+                    let checked = preview_meter
+                        .scope(revise(&config, text, &cache, &early))
+                        .await;
                     running.send_replace(None);
                     Arc::new(checked)
                 };
@@ -659,6 +679,7 @@ impl Revision {
             active,
             task,
             identity,
+            vocabulary,
             snapshot,
         })
     }
@@ -684,6 +705,27 @@ impl Revision {
     }
 
     pub async fn finish_after(
+        self,
+        config: &AppConfig,
+        text: &str,
+        since_stop: Duration,
+    ) -> CorrectOutcome {
+        let vocabulary = self.vocabulary.clone();
+        let meter = self.meter.clone();
+        let mut answer = self.finish_checked(config, text, since_stop).await;
+        // A local patch to a cached preview must also preserve the final names.
+        if answer.result.model_applied
+            && !crate::speech_tools::preserves_names(text, &answer.result.text, &vocabulary)
+        {
+            answer.result.model_applied = false;
+            answer.result.text = text.to_owned();
+            answer.result.fallback_reason =
+                Some(CorrectorFallbackReason::ContextProtectedTokenMismatch);
+            meter.revision_reuse(RevisionReuse::Miss);
+        }
+        answer
+    }
+    async fn finish_checked(
         mut self,
         config: &AppConfig,
         text: &str,
@@ -812,7 +854,7 @@ impl Revision {
             }
             self.task.abort();
             let cache = self.output.borrow().clone();
-            let result = revise(config, text, &cache).await;
+            let result = revise(config, text, &cache, &self.vocabulary).await;
             tracing::debug!(
                 prefix_bytes = result.turn_start,
                 final_bytes = text.len(),
@@ -930,6 +972,45 @@ mod tests {
             messages
         });
         (cfg, task)
+    }
+
+    #[tokio::test]
+    async fn incremental_turns_send_confirmed_names_and_only_matching_aliases() {
+        use lumen_dictionary::DictionaryEntry;
+        let (cfg, server) = mock(vec!["查看云舟。", "打开星河。"]).await;
+        let mut hidden = DictionaryEntry::term("未确认");
+        hidden.confirmed = false;
+        let entries = vec![
+            DictionaryEntry::term("OrchidDB"),
+            hidden,
+            DictionaryEntry::replacement("星合", "星河"),
+        ];
+        let mut worker =
+            Revision::with_vocabulary(cfg.clone(), &IntentSpec::Default, Arc::new(entries))
+                .unwrap();
+        submit(&mut worker, "查看云舟。", false).await;
+        let _ = worker.finish(&cfg, "查看云舟。打开星合。").await;
+        let sent = server.await.unwrap();
+        assert!(sent
+            .iter()
+            .all(|s| s.contains("OrchidDB") && !s.contains("未确认")));
+        assert!(!sent[0].contains("星河"));
+        assert!(sent[1].contains("星河"));
+    }
+
+    #[tokio::test]
+    async fn never_adopt_a_preview_that_changed_a_confirmed_name() {
+        let (cfg, server) = mock(vec!["查询银河的进度。"]).await;
+        let worker = Revision::with_vocabulary(
+            cfg.clone(),
+            &IntentSpec::Default,
+            Arc::new(vec![lumen_dictionary::DictionaryEntry::term("星河")]),
+        )
+        .unwrap();
+        let answer = worker.finish(&cfg, "查询星河的进度。").await;
+        assert_eq!(answer.result.text, "查询星河的进度。");
+        assert!(!answer.result.model_applied);
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     #[tokio::test]

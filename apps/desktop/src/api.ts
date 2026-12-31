@@ -196,9 +196,9 @@ export const api = {
   setAsrEngine: (engine: string) =>
     invoke<string>("set_asr_engine", { engine }),
   getAsrStatus: () => invoke<AsrStatus>("get_asr_status"),
-  startRecording: () => invoke<void>("start_recording"),
-  stopAndTranscribe: (save = true) =>
-    invoke<TranscribeOutcome>("stop_and_transcribe", { save }),
+  startRecording: (instructionOnly = false) => invoke<void>("start_recording", { instructionOnly }),
+  stopAndTranscribe: (save = true, instructionOnly = false) =>
+    invoke<TranscribeOutcome>("stop_and_transcribe", { save, instructionOnly }),
   cancelRecording: () => invoke<void>("cancel_recording"),
 
   getCorrectorConfig: () => invoke<CorrectorStatus>("get_corrector_config"),
@@ -213,6 +213,7 @@ export const api = {
     cleanup?: string;
     cleanupProfile?: string;
     appCleanup?: Record<string, string>;
+    speechTools?: CorrectorStatus["speechTools"];
     selectionRewrite?: boolean;
     diskCapture?: boolean;
     style?: string;
@@ -295,8 +296,8 @@ export const api = {
       volcDictationMode: VolcDictationMode;
       timeoutSecs: number;
     }>("save_asr_service_config", { input }),
-  correctText: (text: string) =>
-    invoke<CorrectTextOutcome>("correct_text", { input: { text } }),
+  correctText: (text: string, instruction?: string) =>
+    invoke<CorrectTextOutcome>("correct_text", { input: { text, instruction } }),
 
   getPermissionStatus: () => invoke<PermissionStatus>("get_permission_status"),
   pollPermissions: () => invoke<PermissionStatus>("poll_permissions"),

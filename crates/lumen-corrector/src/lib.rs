@@ -523,6 +523,14 @@ fn preserves_context_integrity(input: &str, output: &str) -> bool {
     validate_context_integrity(input, output).is_ok()
 }
 
+/// A confirmed alias can differ completely in spelling. Still require
+/// numbers, protected tokens and safety markers to survive a substitution.
+pub fn safe_alias_change(input: &str, output: &str) -> bool {
+    validate_dictation_facts(input, output).is_ok()
+        && preserves_protected_tokens(input, output)
+        && semantic_safety_markers(input) == semantic_safety_markers(output)
+}
+
 /// Check edited speech against its source when other text is in the request.
 pub fn validate_context_integrity(
     input: &str,

@@ -617,6 +617,10 @@ impl RealtimeSession {
                             .unwrap_or("")
                             .to_string();
                         if parsed.is_last {
+                            if let Some(clock) = &clock {
+                                clock.samples.lock().segments =
+                                    crate::speech_tools::segments(&parsed.payload);
+                            }
                             finalized = true;
                             if two_pass && text.trim().is_empty() {
                                 let _ = tx
@@ -1335,6 +1339,7 @@ struct StreamSamples {
     last_update: Option<u64>,
     last_end: u64,
     data: lumen_core::performance::StreamTiming,
+    segments: Vec<crate::speech_tools::Segment>,
 }
 
 impl StreamClock {
@@ -1343,6 +1348,9 @@ impl StreamClock {
             start: std::time::Instant::now(),
             samples: Default::default(),
         }
+    }
+    pub(crate) fn take_segments(&self) -> Vec<crate::speech_tools::Segment> {
+        std::mem::take(&mut self.samples.lock().segments)
     }
     pub(crate) fn capture_started(&self) {
         self.samples.lock().capture_start = Some(std::time::Instant::now());
@@ -1417,6 +1425,7 @@ fn stream_clock_ignores_duplicate_and_invalid_audio_cursors() {
 /// Handle to one live realtime dictation run. The owning task pumps the mic
 /// tap into the session and finishes it on `end`.
 pub struct RealtimeHandle {
+    pub(crate) vocabulary: std::sync::Arc<Vec<lumen_dictionary::DictionaryEntry>>,
     pub(crate) clock: StreamClock,
     pub(crate) revision: Option<crate::incremental_revision::Revision>,
     pub two_pass: bool,
@@ -1507,6 +1516,7 @@ pub fn spawn_realtime_run(
         let _ = outcome_tx.send(outcome);
     });
     RealtimeHandle {
+        vocabulary: Default::default(),
         clock,
         revision: None,
         two_pass,

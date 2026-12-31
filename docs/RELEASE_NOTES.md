@@ -1,16 +1,15 @@
-## Lumen ASR v0.5.2 — 2026-12-30
+## Lumen ASR v0.6.0 — 2026-12-31
 
 ### Dictation and correction
 
-- Realtime dictation buffers audio while connecting. If the buffer fills, dictation falls back to the complete recording.
-- Adaptive correction can reuse a sentence still being checked when you release the hotkey. An immediate spoken correction can reopen the previous sentence.
-- Performance shows how often correction reused a complete result or a prefix. Expand a session to compare queued and recorded sample counts.
+- Set vocabulary and cleanup rules for an app or an exact domain. Domain rules apply during final correction when browser context is available and enabled.
+- Adaptive correction uses confirmed vocabulary and checks names and acronyms. Optional local review checks ambiguous spellings against a short audio segment.
+- Speak a complete shortcut to expand a template. In Record, type or dictate follow-up instructions and undo changes before inserting the draft.
 
-### Text delivery and version reporting
+### Settings and privacy
 
-- On macOS, dictation checks focus just before posting a targeted system paste. Supported Electron editors receive a single paste attempt. Terminal insertion skips a redundant check when no previous observation is active.
-- When a saved dictation shows a delivery warning, check the destination first. You can copy the text again or open the history entry from the main window.
-- Settings, build information and transcript exports now use the desktop release version.
+- Selected terms may be sent to your configured speech and correction services. A domain rule matches the host locally. A spoken edit uses your speech service, and applying it sends the current draft and instruction to the correction model.
+- Local review is off by default. It requires an installed local engine and a confirmed replacement. Performance shows the review duration and whether the proposed change was accepted.
 
 ## Desktop installation notes
 

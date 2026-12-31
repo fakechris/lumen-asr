@@ -36,6 +36,7 @@ export type CorrectorStatus = {
   /** qwen | default */
   cleanupProfile?: string;
   appCleanup?: Record<string, string>;
+  speechTools?: import("./SpeechToolsSettings").SpeechTools;
   selectionRewrite?: boolean;
   diskCapture?: boolean;
   style?: string;

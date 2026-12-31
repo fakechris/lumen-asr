@@ -232,6 +232,9 @@ function Recent({ rows }: { rows: Sample[] }) {
                   {a?.revision_reuse && " · " + reuseLabels[a.revision_reuse]}
                 </p>
                 <p>
+                  {r.timing?.stream?.local_review_ms != null && (
+                    <>本机复听 {number(r.timing.stream.local_review_ms)} ms · {r.timing.stream.local_review_applied ? "已采纳" : "未采纳"} · </>
+                  )}
                   {audioQueue(r) && audioQueue(r) + " · "}
                   预览更新 {number(r.timing?.stream?.updates)} 次 · 滞后采样{" "}
                   {number(r.timing?.stream?.lag_samples)} 次 · AI 请求 {number(a?.requests)} 次 · 有效响应{" "}

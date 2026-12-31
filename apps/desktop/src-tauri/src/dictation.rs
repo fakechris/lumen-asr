@@ -33,6 +33,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Frontmost app captured when hotkey dictation starts — restored before paste.
 static TARGET: Mutex<Option<FrontmostTarget>> = Mutex::new(None);
+// Bound to the capture rather than a view. Navigating away must not turn
+// a spoken edit instruction into a paste or a saved dictation.
+static INSTRUCTION_CAPTURE: AtomicBool = AtomicBool::new(false);
 static SELECTION: Mutex<Option<lumen_platform_macos::SelectionTarget>> = Mutex::new(None);
 
 fn rewrite_command(text: &str) -> bool {
@@ -466,10 +469,18 @@ async fn prepare_insert(
 
 fn apply_app_cleanup(cfg: &mut crate::config::AppConfig, target: Option<&FrontmostTarget>) {
     let Some(target) = target else { return };
-    let level = [target.bundle_id.as_ref(), target.name.as_ref()]
-        .into_iter()
-        .flatten()
-        .find_map(|key| cfg.output.app_cleanup.get(key))
+    let level = cfg
+        .output
+        .speech_tools
+        .scene(target.bundle_id.as_deref(), target.name.as_deref(), None)
+        .map(|s| &s.cleanup)
+        .filter(|level| !level.is_empty())
+        .or_else(|| {
+            [target.bundle_id.as_ref(), target.name.as_ref()]
+                .into_iter()
+                .flatten()
+                .find_map(|key| cfg.output.app_cleanup.get(key))
+        })
         .cloned();
     if let Some(level) = level {
         let _ = cfg
@@ -842,8 +853,12 @@ pub fn asr_status_from(state: &AppState) -> AsrStatus {
 }
 
 #[tauri::command]
-pub fn start_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    start_recording_inner(&state, Some(&app))
+pub fn start_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instruction_only: Option<bool>,
+) -> Result<(), String> {
+    begin_capture(&state, Some(&app), instruction_only.unwrap_or(false))
 }
 
 pub(crate) fn ensure_active_asr_ready(
@@ -928,11 +943,21 @@ fn kick_silero_model_download() {
 }
 
 pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Result<(), String> {
+    begin_capture(state, app, false)
+}
+fn begin_capture(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    instruction: bool,
+) -> Result<(), String> {
     let mut ducking = state
         .dictation_ducking
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if state.audio.is_recording() {
+        if instruction || INSTRUCTION_CAPTURE.load(Ordering::Acquire) {
+            return Err("已有录音正在进行".into());
+        }
         return Ok(());
     }
     // Readiness self-heal: a keyed cloud provider whose key is missing may
@@ -959,7 +984,10 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         bundle_id: target.bundle_id.clone(),
         ..TargetHint::default()
     });
-    state.context.begin(hint);
+    INSTRUCTION_CAPTURE.store(instruction, Ordering::Release);
+    if !instruction {
+        state.context.begin(hint);
+    }
     configure_session_vad(state);
     maybe_start_realtime(state, app);
     maybe_start_chunked(state);
@@ -984,6 +1012,7 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         None
     };
     state.audio.begin(device, spool).map_err(|error| {
+        INSTRUCTION_CAPTURE.store(false, Ordering::Release);
         // Both workers are created before capture starts.
         abort_realtime(state);
         cancel_pane_target_discovery();
@@ -994,11 +1023,12 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         handle.clock.capture_started();
     }
     *ducking = guard;
-    let reserve = state.config.lock().is_ok_and(|cfg| {
-        cfg.output.selection_rewrite
-            && cfg.inject.auto_insert
-            && matches!(cfg.inject.mode.as_str(), "auto" | "paste")
-    });
+    let reserve = !instruction
+        && state.config.lock().is_ok_and(|cfg| {
+            cfg.output.selection_rewrite
+                && cfg.inject.auto_insert
+                && matches!(cfg.inject.mode.as_str(), "auto" | "paste")
+        });
     if reserve && matches!(peek_ui_intent(), IntentSpec::Default) {
         let selection = target
             .as_ref()
@@ -1023,7 +1053,7 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         .lock()
         .map(|config| config.inject.auto_insert && config.learning.post_paste_capture)
         .unwrap_or(false);
-    if pane_observation_enabled {
+    if !instruction && pane_observation_enabled {
         let reserved = state.edit_learning.reserve_target(target.as_ref());
         tracing::info!(
             target_bundle_id = ?target.as_ref().and_then(|value| value.bundle_id.as_deref()),
@@ -1077,7 +1107,11 @@ pub async fn stop_and_transcribe(
     app: AppHandle,
     state: State<'_, AppState>,
     save: Option<bool>,
+    instruction_only: Option<bool>,
 ) -> Result<TranscribeOutcome, String> {
+    if instruction_only.unwrap_or(false) {
+        return finish_capture(&state, false, Some(&app), true).await;
+    }
     stop_and_transcribe_inner(&state, save.unwrap_or(true), Some(&app)).await
 }
 
@@ -1180,6 +1214,16 @@ pub async fn stop_and_transcribe_inner(
     save: bool,
     app: Option<&AppHandle>,
 ) -> Result<TranscribeOutcome, String> {
+    let instruction = INSTRUCTION_CAPTURE.load(Ordering::Acquire);
+    finish_capture(state, save && !instruction, app, instruction).await
+}
+
+async fn finish_capture(
+    state: &AppState,
+    save: bool,
+    app: Option<&AppHandle>,
+    instruction_only: bool,
+) -> Result<TranscribeOutcome, String> {
     let pipeline_started = Instant::now();
     let meter = state
         .realtime
@@ -1226,7 +1270,12 @@ pub async fn stop_and_transcribe_inner(
     } else {
         asr_cfg.provider.clone()
     };
-    let intent = take_session_intent();
+    let mut intent = take_session_intent();
+    if instruction_only {
+        cfg.inject.auto_insert = false;
+        cfg.output.selection_rewrite = false;
+        intent = IntentSpec::Raw;
+    }
     let mut attempt = DictationAttemptRecord::new(rec.id);
     attempt.pipeline_identity = build_pipeline_identity(
         state,
@@ -1243,6 +1292,7 @@ pub async fn stop_and_transcribe_inner(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let result = state.audio.finish();
+        INSTRUCTION_CAPTURE.store(false, Ordering::Release);
         drop(ducking.take());
         state.capture.end_dictation();
         result
@@ -1404,6 +1454,12 @@ pub async fn stop_and_transcribe_inner(
 
     let asr_started = Instant::now();
     let mut revision = None;
+    let (vocabulary, clock) = state
+        .realtime
+        .lock()
+        .as_ref()
+        .map(|handle| (handle.vocabulary.clone(), Some(handle.clock.clone())))
+        .unwrap_or_default();
     let realtime_final =
         finish_realtime(state, &mut attempt, &mut revision, recorded_samples).await;
     let realtime_used = matches!(&realtime_final, Some(Ok(text)) if !text.trim().is_empty());
@@ -1419,7 +1475,13 @@ pub async fn stop_and_transcribe_inner(
         // INV-1806: a no-speech stretch can make the recognizer write the
         // injected dictionary back out ("…嗯。Lumen、Tauri。"); contrast the
         // same audio without hot words and drop only unspoken terms.
-        let text = guard_realtime_hotword_echo(state, text, &samples_16k).await;
+        let text = guard_realtime_hotword_echo(
+            state,
+            text,
+            &samples_16k,
+            &crate::speech_tools::hints(&vocabulary),
+        )
+        .await;
         let mut result = AsrResult::new(text, AsrEngineId::Other);
         result.engine_label = label.clone();
         if let Some(runtime) = attempt.pipeline_metrics.asr_runtime.clone() {
@@ -1462,7 +1524,8 @@ pub async fn stop_and_transcribe_inner(
     };
     let asr_engine_label = asr_run.engine_label;
     attempt.pipeline_identity.asr_engine = asr_engine_label.clone();
-    let (asr_text, enhanced_text) = apply_asr_result(&mut attempt, &asr_run.result, asr_started);
+    let (asr_text, mut enhanced_text) =
+        apply_asr_result(&mut attempt, &asr_run.result, asr_started);
     tracing::info!(
         attempt_id = %attempt.id,
         asr_chars = asr_text.chars().count(),
@@ -1476,7 +1539,92 @@ pub async fn stop_and_transcribe_inner(
     let rewrite = requested_rewrite
         .then(|| rewrite_instruction(&asr_text))
         .flatten();
-    let correction = if let Some(instruction) = rewrite {
+    let ordinary = matches!(intent, IntentSpec::Default) && !requested_rewrite;
+    let tools = cfg.output.speech_tools.clone();
+    let snippet = ordinary.then(|| tools.expansion(&asr_text)).flatten();
+    if ordinary && snippet.is_none() && realtime_used {
+        if tools.local_review {
+            let parts = clock
+                .as_ref()
+                .map(|c| c.take_segments())
+                .unwrap_or_default();
+            if let Some(plan) =
+                crate::speech_tools::review(&enhanced_text, &vocabulary, &parts, samples_16k.len())
+            {
+                if let Some(engine) =
+                    local_hedge_engine_kind(state).and_then(|k| local_asr_engine(state, k).ok())
+                {
+                    let start = Instant::now();
+                    let req = AsrRequest::new(samples_16k[plan.range.clone()].to_vec(), 16_000);
+                    let answer =
+                        tokio::time::timeout(Duration::from_millis(800), engine.transcribe(req))
+                            .await;
+                    let update = answer
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|r| plan.apply(&enhanced_text, &r.text));
+                    if let Some(stream) = attempt
+                        .pipeline_metrics
+                        .timing
+                        .as_mut()
+                        .and_then(|t| t.stream.as_mut())
+                    {
+                        stream.local_review_ms = Some(elapsed_ms(start));
+                        stream.local_review_applied = Some(update.is_some());
+                    }
+                    if let Some(updated) = update {
+                        enhanced_text = updated;
+                        attempt.asr_enhanced = Some(enhanced_text.clone());
+                    }
+                }
+            }
+        }
+        // The privacy-filtered domain arrives after opening the audio socket.
+        // Never reuse an application-only answer for a different site policy.
+        let domain = captured_context
+            .as_ref()
+            .and_then(|c| c.browser.as_ref())
+            .and_then(|b| b.domain.as_deref());
+        if let Some(scene) = tools
+            .scene(None, None, domain)
+            .filter(|_| cfg.corrector.use_captured_context && !tools.scenes.is_empty())
+        {
+            if !scene.cleanup.is_empty() {
+                let _ = cfg
+                    .output
+                    .set_cleanup_for_asr_provider(&cfg.asr.provider, &scene.cleanup);
+            }
+            if revision.is_some() {
+                let scoped = crate::speech_tools::vocabulary(load_dictionary(state), Some(scene));
+                revision = crate::incremental_revision::Revision::with_vocabulary(
+                    cfg.clone(),
+                    &intent,
+                    Arc::new(scoped),
+                );
+                if let Some(worker) = revision.as_mut() {
+                    worker.meter = meter.clone();
+                }
+            }
+        }
+    }
+    let correction = if instruction_only || snippet.is_some() {
+        drop(revision);
+        let text = snippet.unwrap_or_else(|| asr_text.clone());
+        let engine = if instruction_only {
+            "instruction"
+        } else {
+            "snippet"
+        }
+        .to_owned();
+        attempt.corrected = Some(text.clone());
+        attempt.pipeline_identity.corrector_engine = engine.clone();
+        CorrectionStageOutput {
+            text,
+            engine,
+            model_applied: false,
+            fallback_reason: None,
+        }
+    } else if let Some(instruction) = rewrite {
         drop(revision);
         clear_unconsumed_edit_target();
         let selected = selection
@@ -2195,6 +2343,7 @@ pub fn cancel_recording_inner(state: &AppState) -> Result<(), String> {
         .dictation_ducking
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    INSTRUCTION_CAPTURE.store(false, Ordering::Release);
     state.context.clear_active();
     state
         .edit_learning
@@ -2401,13 +2550,19 @@ pub(crate) fn recover_asr_key_sync(state: &AppState) -> String {
     }
 }
 
-/// Personal-dictionary terms used to bias the realtime recognizer (the
-/// streaming replacement for the LLM correction pass). INV-1803: one
-/// shared policy — capped at 30, most-recently-modified first (a longer
-/// list slows a streaming recognizer and lowers its accuracy; the newest
-/// entries are the ones the user is making stick).
+fn load_dictionary(state: &AppState) -> Vec<lumen_dictionary::DictionaryEntry> {
+    state
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|store| store.list_dictionary().ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
 fn realtime_hotwords_from_entries(entries: &[lumen_dictionary::DictionaryEntry]) -> Vec<String> {
-    lumen_dictionary::select_hotword_terms(entries, lumen_dictionary::REALTIME_HOTWORDS)
+    crate::speech_tools::hints(&crate::speech_tools::vocabulary(entries.to_vec(), None))
 }
 
 /// Realtime dictation is active when the user enabled it, the selected
@@ -2443,14 +2598,22 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
     let provider = canonical_asr_provider(&asr_cfg.provider);
     let (tap, rx) = lumen_asr::live_tap();
     let _ = state.audio.set_live_tap(Some(tap));
-    let hotwords = state
-        .store
+    let target = TARGET.lock().ok().and_then(|guard| guard.clone());
+    let cfg = state
+        .config
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .and_then(|store| store.list_dictionary().ok())
-        .map(|entries| realtime_hotwords_from_entries(&entries))
-        .unwrap_or_default();
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let scene = cfg.output.speech_tools.scene(
+        target.as_ref().and_then(|t| t.bundle_id.as_deref()),
+        target.as_ref().and_then(|t| t.name.as_deref()),
+        None,
+    );
+    let vocabulary = Arc::new(crate::speech_tools::vocabulary(
+        load_dictionary(state),
+        scene,
+    ));
+    let hotwords = crate::speech_tools::hints(&vocabulary);
     if !hotwords.is_empty() {
         tracing::debug!(
             count = hotwords.len(),
@@ -2459,8 +2622,7 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
     }
     let two_pass = provider == "volcengine"
         && asr_cfg.volc_dictation_mode != crate::config::VolcDictationMode::Legacy;
-    let target = TARGET.lock().ok().and_then(|guard| guard.clone());
-    let revision = if two_pass {
+    let revision = if two_pass && !INSTRUCTION_CAPTURE.load(Ordering::Acquire) {
         state
             .config
             .lock()
@@ -2468,7 +2630,11 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
             .map(|cfg| cfg.clone())
             .and_then(|mut cfg| {
                 apply_app_cleanup(&mut cfg, target.as_ref());
-                crate::incremental_revision::Revision::start(cfg, &peek_ui_intent())
+                crate::incremental_revision::Revision::with_vocabulary(
+                    cfg,
+                    &peek_ui_intent(),
+                    vocabulary.clone(),
+                )
             })
     } else {
         None
@@ -2501,6 +2667,7 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
         }) as std::sync::Arc<dyn Fn(&str) + Send + Sync>
     });
     let mut handle = crate::realtime_asr::spawn_realtime_run(config, rx, on_partial);
+    handle.vocabulary = vocabulary;
     handle.revision = revision;
     tracing::info!(provider, "realtime dictation session starting");
     *state.realtime.lock() = Some(handle);
@@ -2657,19 +2824,12 @@ async fn guard_realtime_hotword_echo(
     state: &AppState,
     text: String,
     samples_16k: &[f32],
+    hotwords: &[String],
 ) -> String {
-    let hotwords = state
-        .store
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .and_then(|store| store.list_dictionary().ok())
-        .map(|entries| realtime_hotwords_from_entries(&entries))
-        .unwrap_or_default();
     if hotwords.is_empty() || text.trim().is_empty() {
         return text;
     }
-    let Some(run) = lumen_dictionary::detect_term_echo(&text, &hotwords) else {
+    let Some(run) = lumen_dictionary::detect_term_echo(&text, hotwords) else {
         return text;
     };
     let (provider_cfg, engine_kind) = {

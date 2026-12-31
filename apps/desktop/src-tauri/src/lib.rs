@@ -53,6 +53,7 @@ mod provider_presets;
 mod realtime_asr;
 mod secret_store;
 mod session_debug;
+mod speech_tools;
 mod ui_cmd;
 mod volcengine_asr;
 mod volume_mon;

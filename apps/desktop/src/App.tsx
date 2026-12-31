@@ -7,6 +7,7 @@ import { HotkeyRecorder } from "./HotkeyRecorder";
 import { OnboardingWizard } from "./OnboardingWizard";
 import { formatHotkeyLabel } from "./hotkeyFormat";
 import { chooseAudioDevice } from "./audioDeviceSelection";
+import { emptyTools, SpeechToolsSettings } from "./SpeechToolsSettings";
 import { ClipboardWriteGate } from "./clipboardWriteGate";
 import { firstNonBlankText } from "./sessionText";
 import { LatestRequestGate } from "./latestRequestGate";
@@ -1817,6 +1818,43 @@ function RecordPanel({
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [text, setText] = useState("");
+  const [instruction, setInstruction] = useState("");
+  const [dictatingEdit, setDictatingEdit] = useState(false);
+  const [undo, setUndo] = useState<string[]>([]);
+  const editEpoch = useRef(0);
+  function resetEdits() {
+    editEpoch.current++;
+    setUndo([]);
+    setInstruction("");
+    setDictatingEdit(false);
+  }
+  async function applyInstruction() {
+    if (!instruction.trim() || !text.trim() || busy || recording) return;
+    const epoch = ++editEpoch.current;
+    onBusy(true);
+    onError(null);
+    try {
+      const out = await api.correctText(text, instruction.trim());
+      if (epoch !== editEpoch.current) return;
+      if (!out.modelApplied || !out.text.trim()) {
+        onError("未能完成改写，已保留原文。请检查 AI 校对设置。");
+        return;
+      }
+      if (out.text === text) {
+        onError("本次改写没有改变文字。");
+        return;
+      }
+      setUndo(prev => [...prev.slice(-9), text]);
+      setText(out.text);
+      setBaseline(out.text);
+      setLiveCandidates([]);
+      setInstruction("");
+    } catch (error) {
+      if (epoch === editEpoch.current) onError(String(error));
+    } finally {
+      onBusy(false);
+    }
+  }
   const [asrText, setAsrText] = useState("");
   const [meta, setMeta] = useState<string>("");
   const [baseline, setBaseline] = useState("");
@@ -1884,6 +1922,7 @@ function RecordPanel({
         fallbackReason?: string | null;
       };
       if (!detail) return;
+      resetEdits();
       const finalText = detail.text || detail.correctedText || "";
       setText(finalText);
       setAsrText(detail.asrText || "");
@@ -1933,14 +1972,17 @@ function RecordPanel({
     }
   }
 
-  async function startRecording() {
+  async function startRecording(edit = false) {
     onBusy(true);
     onError(null);
     setStartError(null);
-    setText("");
-    setAsrText("");
-    setMeta("");
-    setSessionHasAudio(false);
+    if (!edit) {
+      resetEdits();
+      setText("");
+      setAsrText("");
+      setMeta("");
+      setSessionHasAudio(false);
+    }
     try {
       if (IS_WINDOWS) {
         const currentPermission = await api.getPermissionStatus();
@@ -1953,7 +1995,8 @@ function RecordPanel({
           }
         }
       }
-      await api.startRecording();
+      await api.startRecording(edit);
+      setDictatingEdit(edit);
       setRecording(true);
       await refreshStatus();
     } catch (e) {
@@ -1995,8 +2038,13 @@ function RecordPanel({
     onBusy(true);
     onError(null);
     try {
-      const out = await api.stopAndTranscribe(true);
+      const out = await api.stopAndTranscribe(!dictatingEdit, dictatingEdit);
       setRecording(false);
+      if (dictatingEdit || out.correctorEngine === "instruction") {
+        setDictatingEdit(false);
+        setInstruction(out.asrText);
+        return;
+      }
       setAsrText(out.asrText);
       setText(out.text);
       setBaseline(out.text);
@@ -2092,6 +2140,7 @@ function RecordPanel({
     onBusy(true);
     try {
       await api.cancelRecording();
+      setDictatingEdit(false);
       setRecording(false);
       await refreshStatus();
     } catch (e) {
@@ -2226,7 +2275,7 @@ function RecordPanel({
                 disabled={busy}
                 onClick={() => void stop()}
               >
-                停止并转写 ({seconds}s)
+                {dictatingEdit ? "结束指令录音" : "停止并转写"} ({seconds}s)
               </button>
               <button
                 type="button"
@@ -2299,10 +2348,35 @@ function RecordPanel({
           className="textarea"
           rows={8}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          disabled={busy || recording}
+          onChange={(e) => { editEpoch.current++; setText(e.target.value); }}
           onBlur={() => void onTextBlurLearn()}
           placeholder={recording ? "录音中…" : "转写文本将显示在这里"}
         />
+        {text.trim() && (
+          <div className="speech-tools">
+            <label className="field-label" htmlFor="edit-instruction">连续改写</label>
+            <input id="edit-instruction" className="input" value={instruction} maxLength={1000}
+              disabled={busy || recording} placeholder="例如，保留日期，压缩成两句话"
+              onChange={e => setInstruction(e.target.value)} />
+            <div className="actions">
+              <button className="btn small ghost" disabled={busy || !ready || (recording && !dictatingEdit) || (IS_WINDOWS && !microphoneNoticeAcknowledged)}
+                onClick={() => void (recording ? stop() : startRecording(true))}>
+                {recording && dictatingEdit ? "结束指令录音" : "口述指令"}
+              </button>
+              <button className="btn small" disabled={busy || recording || !instruction.trim()} onClick={() => void applyInstruction()}>改写当前文本</button>
+              <button className="btn small ghost" disabled={busy || recording || !undo.length}
+                onClick={() => {
+                  const previous = undo[undo.length - 1];
+                  setText(previous);
+                  setBaseline(previous);
+                  setUndo(undo.slice(0, -1));
+                  setLiveCandidates([]);
+                }}>撤销改写</button>
+            </div>
+            <p className="muted-text">口述使用当前识别服务。点击改写会把当前正文和指令发给校对模型，只更新此处草稿，可继续修改或手动插入。</p>
+          </div>
+        )}
         {liveCandidates.length > 0 && (
           <div className="field-block" style={{ marginTop: 10 }}>
             <div className="field-label">检测到编辑 → 可学习</div>
@@ -2478,6 +2552,7 @@ function SettingsPanel({
   const [asrAppId, setAsrAppId] = useState("");
   const [asrModels, setAsrModels] = useState<AsrModelStatus | null>(null);
   const [asrCustomPath, setAsrCustomPath] = useState("");
+  const [speechTools, setSpeechTools] = useState(emptyTools);
   const [appRules, setAppRules] = useState<[string, string][]>([]);
   const [diskCapture, setDiskCapture] = useState(false);
   const [selectionRewrite, setSelectionRewrite] = useState(false);
@@ -2673,6 +2748,7 @@ function SettingsPanel({
         setProfileName(c.profileName || "");
         setLiveModels(null);
         setTimeoutSecs(c.timeoutSecs);
+        setSpeechTools(c.speechTools ?? emptyTools);
         setAppRules(Object.entries(c.appCleanup || {}));
         setSelectionRewrite(!!c.selectionRewrite);
         setDiskCapture(!!c.diskCapture);
@@ -2808,6 +2884,7 @@ function SettingsPanel({
         throw new Error("请填写应用名称或 Bundle ID，并移除重复规则");
       }
       const input: Parameters<typeof api.saveCorrectorConfig>[0] = {
+        speechTools,
         appCleanup: rules,
         selectionRewrite,
         diskCapture,
@@ -4573,6 +4650,7 @@ function SettingsPanel({
             ))}
             <button type="button" disabled={busy || appRules.length >= 100} onClick={() => setAppRules([...appRules, ["", "light"]])}>添加应用</button>
           </details>
+          <SpeechToolsSettings value={speechTools} change={setSpeechTools} busy={busy} />
           <div className="muted-text">
             <label><input type="checkbox" checked={diskCapture} disabled={busy}
               onChange={e => setDiskCapture(e.target.checked)} /> 长录音使用临时文件</label>
