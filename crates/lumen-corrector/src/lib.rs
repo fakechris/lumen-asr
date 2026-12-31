@@ -205,6 +205,7 @@ pub struct IntegrityPolicy {
     /// language, so character counts say nothing about it and its
     /// characters are legitimately all new.
     pub translate: bool,
+    draft_rewrite: bool,
 }
 
 impl IntegrityPolicy {
@@ -213,6 +214,15 @@ impl IntegrityPolicy {
         Self {
             cleanup,
             translate: false,
+            draft_rewrite: false,
+        }
+    }
+
+    /// User-requested rewrite displayed for review, never automatically pasted.
+    pub fn draft_rewrite() -> Self {
+        Self {
+            draft_rewrite: true,
+            ..Self::cleanup(lumen_prompts::CleanupLevel::Strong)
         }
     }
 
@@ -221,6 +231,7 @@ impl IntegrityPolicy {
         Self {
             cleanup,
             translate: true,
+            draft_rewrite: false,
         }
     }
 }
@@ -654,6 +665,13 @@ fn validate_general_integrity(
     let output_chars = core_output.chars().count();
     let long_enough = input_chars > LENGTH_CHECK_MIN_INPUT_CHARS;
 
+    if policy.draft_rewrite {
+        reject_quoted_payload(input, output_trimmed)?;
+        if output_chars > 12_000 || core_output.is_empty() {
+            return Err(CorrectorFallbackReason::OutputExpanded);
+        }
+        return Ok(Vec::new());
+    }
     // A translation is in another language. Its length ratio is only
     // reported, and its characters are all new by design, so neither check
     // can refuse it; only quoted content it invented still can.

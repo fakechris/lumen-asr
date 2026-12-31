@@ -375,11 +375,90 @@ fn eligible_tail<'a>(source: &str, output: &str, text: &'a str) -> Option<&'a st
     Some(tail)
 }
 
+type Writer = dyn Fn(uuid::Uuid, Vec<String>, &[u8]) -> Result<lumen_store::ContextStageUsage, String>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+pub(crate) struct UsageLog {
+    pub id: uuid::Uuid,
+    writer: Option<Arc<Writer>>,
+    usages: Arc<std::sync::Mutex<Vec<lumen_store::ContextStageUsage>>>,
+}
+impl Default for UsageLog {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            writer: None,
+            usages: Default::default(),
+        }
+    }
+}
+impl UsageLog {
+    pub fn new(
+        writer: impl Fn(uuid::Uuid, Vec<String>, &[u8]) -> Result<lumen_store::ContextStageUsage, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            writer: Some(Arc::new(writer)),
+            ..Default::default()
+        }
+    }
+    fn record(&self, entries: &[lumen_dictionary::DictionaryEntry], text: &str) -> Option<usize> {
+        use lumen_store::{ContextStageUsage, PipelineStage};
+        let dict = crate::corrector_svc::dictionary_context(entries, text);
+        if dict.terms.is_empty() && dict.replacements.is_empty() {
+            return None;
+        }
+        let projection = serde_json::to_vec(&dict).ok()?;
+        let mut log = self.usages.lock().ok()?;
+        let index = log.len();
+        let sources = vec![
+            "personal_dictionary".to_string(),
+            format!("revision_{index}"),
+        ];
+        let usage = self
+            .writer
+            .as_ref()
+            .and_then(|write| write(self.id, sources.clone(), &projection).ok());
+        if let Some(usage) = usage {
+            log.push(usage);
+            Some(index)
+        } else {
+            log.push(ContextStageUsage {
+                stage: PipelineStage::Corrector,
+                sources,
+                captured: true,
+                not_used_reason: Some("dictionary_provenance_persistence_failed".into()),
+                ..Default::default()
+            });
+            None
+        }
+    }
+    fn sent(&self, index: usize) {
+        if let Ok(mut log) = self.usages.lock() {
+            log[index].sent = true;
+            log[index].consumed = true;
+        }
+    }
+    pub fn attach(&self, attempt: &mut lumen_store::DictationAttemptRecord) {
+        if let Ok(log) = self.usages.lock() {
+            attempt
+                .pipeline_inputs
+                .stage_usages
+                .extend(log.iter().cloned());
+        }
+    }
+}
+
 async fn revise(
     config: &AppConfig,
     text: &str,
     cache: &Cache,
     vocabulary: &[lumen_dictionary::DictionaryEntry],
+    log: &UsageLog,
 ) -> Checked {
     let split = cache.split(text);
     let (turn_start, output_start, turn, previous) = match split {
@@ -399,15 +478,29 @@ async fn revise(
         None => (0, 0, text, None),
     };
     let entries = crate::speech_tools::turn_entries(vocabulary, turn);
+    let recorded = log.record(&entries, turn);
+    let disclosed = if recorded.is_some() {
+        entries.as_slice()
+    } else {
+        &[]
+    };
     let mut answer = run_with_turn(
         config,
         turn,
-        &entries,
+        disclosed,
         IntentSpec::Default,
         None,
         Some(DictationTurn { previous }),
     )
     .await;
+    if let Some(index) = recorded {
+        if !matches!(
+            answer.result.fallback_reason,
+            Some(CorrectorFallbackReason::BuildFailed)
+        ) {
+            log.sent(index);
+        }
+    }
     if answer.result.model_applied {
         let revised = answer.result.text.trim();
         let echo = previous
@@ -440,6 +533,7 @@ async fn revise(
 }
 
 pub(crate) struct Revision {
+    pub(crate) log: UsageLog,
     pub(crate) meter: lumen_corrector::meter::Meter,
     input: watch::Sender<Snapshot>,
     boundaries: tokio::sync::mpsc::Sender<String>,
@@ -472,11 +566,32 @@ impl Revision {
     pub fn start(config: AppConfig, intent: &IntentSpec) -> Option<Self> {
         Self::with_vocabulary(config, intent, Default::default())
     }
-    pub fn with_vocabulary(
+    #[cfg(test)]
+    fn with_vocabulary(
         config: AppConfig,
         intent: &IntentSpec,
         vocabulary: Arc<Vec<lumen_dictionary::DictionaryEntry>>,
     ) -> Option<Self> {
+        Self::recorded(
+            config,
+            intent,
+            vocabulary,
+            UsageLog::new(|_, sources, _| {
+                Ok(lumen_store::ContextStageUsage {
+                    sources,
+                    selected: true,
+                    ..Default::default()
+                })
+            }),
+        )
+    }
+    pub fn recorded(
+        config: AppConfig,
+        intent: &IntentSpec,
+        vocabulary: Arc<Vec<lumen_dictionary::DictionaryEntry>>,
+        log: UsageLog,
+    ) -> Option<Self> {
+        let early_log = log.clone();
         let early = vocabulary.clone();
         if !enabled(&config, intent) {
             return None;
@@ -613,7 +728,7 @@ impl Revision {
                     last_request = tokio::time::Instant::now();
                     running.send_replace(Some(input.clone()));
                     let checked = preview_meter
-                        .scope(revise(&config, text, &cache, &early))
+                        .scope(revise(&config, text, &cache, &early, &early_log))
                         .await;
                     running.send_replace(None);
                     Arc::new(checked)
@@ -680,6 +795,7 @@ impl Revision {
             task,
             identity,
             vocabulary,
+            log,
             snapshot,
         })
     }
@@ -854,7 +970,7 @@ impl Revision {
             }
             self.task.abort();
             let cache = self.output.borrow().clone();
-            let result = revise(config, text, &cache, &self.vocabulary).await;
+            let result = revise(config, text, &cache, &self.vocabulary, &self.log).await;
             tracing::debug!(
                 prefix_bytes = result.turn_start,
                 final_bytes = text.len(),
@@ -972,6 +1088,44 @@ mod tests {
             messages
         });
         (cfg, task)
+    }
+
+    #[tokio::test]
+    async fn rewrite_allows_compression_with_automatic_cleanup_disabled() {
+        let (mut cfg, server) = mock(vec!["按期完成。"]).await;
+        cfg.output.cleanup = "none".into();
+        let instruction = format!("{}保留尾部要求", "简".repeat(994));
+        let result = crate::corrector_svc::rewrite_draft(
+            &cfg,
+            "这项工作目前已经按照之前约定的时间全部完成了。",
+            &instruction,
+        )
+        .await
+        .unwrap();
+        assert!(result.model_applied);
+        assert!(server.await.unwrap()[0].contains("保留尾部要求"));
+        assert!(
+            crate::corrector_svc::rewrite_draft(&cfg, "正文", &format!("{instruction}超"))
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn failed_projection_omits_terms_before_request() {
+        let (cfg, server) = mock(vec!["打开文档。"]).await;
+        let log = UsageLog::default();
+        let worker = Revision::recorded(
+            cfg.clone(),
+            &IntentSpec::Default,
+            Arc::new(vec![lumen_dictionary::DictionaryEntry::term("OrchidDB")]),
+            log.clone(),
+        )
+        .unwrap();
+        let _ = worker.finish(&cfg, "打开文档。").await;
+        assert!(!server.await.unwrap()[0].contains("OrchidDB"));
+        let rows = log.usages.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].sent && !rows[0].selected);
     }
 
     #[tokio::test]

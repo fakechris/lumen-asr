@@ -569,36 +569,27 @@ pub async fn correct_text(
         });
     }
 
-    let entries = {
-        let store_guard = state
-            .store
-            .lock()
-            .map_err(|_| "store lock poisoned".to_string())?;
-        match store_guard.as_ref() {
-            Some(s) => s.list_dictionary().unwrap_or_default(),
-            None => vec![],
-        }
-    };
-
-    let mut cfg = state
+    let cfg = state
         .config
         .lock()
         .map_err(|_| "config lock poisoned".to_string())?
         .clone();
+    let corr = if let Some(instruction) = input.instruction {
+        crate::corrector_svc::rewrite_draft(&cfg, &text, &instruction).await?
+    } else {
+        let entries = {
+            let store_guard = state
+                .store
+                .lock()
+                .map_err(|_| "store lock poisoned".to_string())?;
+            match store_guard.as_ref() {
+                Some(s) => s.list_dictionary().unwrap_or_default(),
+                None => vec![],
+            }
+        };
 
-    if let Some(instruction) = input.instruction {
-        let instruction = instruction.trim();
-        if instruction.is_empty()
-            || instruction.chars().count() > 1000
-            || text.chars().count() > 12000
-        {
-            return Err("改写指令需为 1–1000 字，正文最多 12000 字".into());
-        }
-        cfg.output.custom_enabled = true;
-        cfg.output.custom_instruction = instruction.into();
-        cfg.corrector.use_captured_context = false;
-    }
-    let corr = run_correct(&cfg, &text, &entries).await;
+        run_correct(&cfg, &text, &entries).await
+    };
     Ok(CorrectTextOutcome {
         text: corr.text,
         model_applied: corr.model_applied,

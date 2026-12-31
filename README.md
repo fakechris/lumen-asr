@@ -42,7 +42,7 @@ Details and engine choices below.
 
 ### What’s new in v0.6.0
 
-- Set vocabulary and cleanup rules for an app or an exact domain. Domain rules apply during final correction when browser context is available and enabled.
+- Set vocabulary and cleanup rules for an app or an exact domain. Domain rules apply during final correction in incremental or adaptive realtime dictation when browser context is available and enabled.
 - Adaptive correction uses confirmed vocabulary and checks names and acronyms. Optional local review checks ambiguous spellings against a short audio segment.
 - Speak a complete shortcut to expand a template. In Record, type or dictate follow-up instructions and undo changes before inserting the draft.
 
@@ -366,7 +366,7 @@ not paused; this option does not change the system mute switch.
 
 ### v0.6.0 更新
 
-- 按应用或完整域名配置词表和整理强度。启用浏览器上下文并获取域名后，网站规则在最终校对时生效。
+- 按应用或完整域名配置词表和整理强度。实时听写使用增量或自适应模式、启用浏览器上下文并获取域名后，网站规则在最终校对时生效。
 - 增量校对使用已确认的词表，并检查专名和缩写。可开启本地复听，用短音频核对易混词。
 - 单独说出完整口令即可展开模板。在录音页可口述或输入指令，逐轮改写、撤销，确认后再插入。
 

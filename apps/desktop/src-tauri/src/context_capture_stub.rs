@@ -170,6 +170,10 @@ impl ContextRecorder {
         session_id
     }
 
+    pub(crate) fn revision_log(&self) -> crate::incremental_revision::UsageLog {
+        Default::default()
+    }
+
     pub fn take_active(&self) -> Option<ActiveContextCapture> {
         self.active.lock().ok().and_then(|mut active| active.take())
     }

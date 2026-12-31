@@ -409,6 +409,39 @@ impl ContextRecorder {
         session_id
     }
 
+    pub(crate) fn revision_log(&self) -> crate::incremental_revision::UsageLog {
+        let Some(capture_id) = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|active| active.as_ref().map(|a| a.capture_id.0))
+        else {
+            return Default::default();
+        };
+        let root = self.root.clone();
+        let sealer = self.sealer.clone();
+        let lock = self.persistence_lock.clone();
+        crate::incremental_revision::UsageLog::new(move |attempt_id, sources, projection| {
+            persist_stage_usage(
+                &root,
+                sealer.as_deref(),
+                &lock,
+                StageUsageInput {
+                    capture_id: Some(capture_id),
+                    attempt_id,
+                    stage: PipelineStage::Corrector,
+                    sources,
+                    projection: Some(projection),
+                    captured: true,
+                    selected: true,
+                    consumed: false,
+                    sent: false,
+                    not_used_reason: None,
+                },
+            )
+        })
+    }
+
     pub fn take_active(&self) -> Option<ActiveContextCapture> {
         self.active.lock().ok().and_then(|mut active| active.take())
     }

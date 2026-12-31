@@ -1821,6 +1821,7 @@ function RecordPanel({
   const [instruction, setInstruction] = useState("");
   const [dictatingEdit, setDictatingEdit] = useState(false);
   const [undo, setUndo] = useState<string[]>([]);
+  const retryInstruction = useRef(false);
   const editEpoch = useRef(0);
   function resetEdits() {
     editEpoch.current++;
@@ -1922,6 +1923,12 @@ function RecordPanel({
         fallbackReason?: string | null;
       };
       if (!detail) return;
+      if (detail.correctorEngine === "instruction") {
+        setInstruction(detail.asrText || detail.text || "");
+        setDictatingEdit(false);
+        setRecording(false);
+        return;
+      }
       resetEdits();
       const finalText = detail.text || detail.correctedText || "";
       setText(finalText);
@@ -1976,6 +1983,7 @@ function RecordPanel({
     onBusy(true);
     onError(null);
     setStartError(null);
+    retryInstruction.current = edit;
     if (!edit) {
       resetEdits();
       setText("");
@@ -2295,7 +2303,7 @@ function RecordPanel({
               type="button"
               className="btn small"
               disabled={busy || !ready}
-              onClick={() => void start()}
+              onClick={() => void (retryInstruction.current ? startRecording(true) : start())}
             >
               重试录音
             </button>

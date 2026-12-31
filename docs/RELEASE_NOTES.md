@@ -2,7 +2,7 @@
 
 ### Dictation and correction
 
-- Set vocabulary and cleanup rules for an app or an exact domain. Domain rules apply during final correction when browser context is available and enabled.
+- Set vocabulary and cleanup rules for an app or an exact domain. Domain rules apply during final correction in incremental or adaptive realtime dictation when browser context is available and enabled.
 - Adaptive correction uses confirmed vocabulary and checks names and acronyms. Optional local review checks ambiguous spellings against a short audio segment.
 - Speak a complete shortcut to expand a template. In Record, type or dictate follow-up instructions and undo changes before inserting the draft.
 

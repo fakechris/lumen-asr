@@ -201,7 +201,22 @@ pub fn preserves_names(raw: &str, edited: &str, entries: &[DictionaryEntry]) -> 
         counts
     }
     if counts(raw) != counts(edited) {
-        return false;
+        let mut canonical = raw.to_owned();
+        for rule in entries.iter().filter(|e| e.confirmed) {
+            if let (Some(from), Some(to)) = (rule.from_text.as_deref(), rule.to_text.as_deref()) {
+                if !from.is_empty()
+                    && !to.is_empty()
+                    && unique_word(raw, from)
+                    && unique_word(edited, to)
+                    && lumen_corrector::safe_alias_change(from, to)
+                {
+                    canonical = canonical.replacen(from, to, 1);
+                }
+            }
+        }
+        if counts(&canonical) != counts(edited) {
+            return false;
+        }
     }
     entries
         .iter()
@@ -413,6 +428,9 @@ mod tests {
 
     #[test]
     fn protect_word_identity_and_count() {
+        let rules = [DictionaryEntry::replacement("sequel", "SQL")];
+        assert!(preserves_names("使用sequel", "使用SQL", &rules));
+        assert!(!preserves_names("使用sequel", "使用SQL API", &rules));
         let entries = [DictionaryEntry::term("星河")];
         for changed in [
             "换成星河 AB",

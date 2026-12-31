@@ -1232,6 +1232,13 @@ async fn finish_capture(
         .and_then(|h| h.revision.as_ref())
         .map(|r| r.meter.clone())
         .unwrap_or_default();
+    let log = state
+        .realtime
+        .lock()
+        .as_ref()
+        .and_then(|h| h.revision.as_ref())
+        .map(|r| r.log.clone())
+        .unwrap_or_default();
     meter.mark_stop();
     let clear_unconsumed_edit_target = || {
         state
@@ -1277,6 +1284,12 @@ async fn finish_capture(
         intent = IntentSpec::Raw;
     }
     let mut attempt = DictationAttemptRecord::new(rec.id);
+    attempt.id = log.id;
+    let persist_attempt =
+        |state: &AppState, save: bool, rec: &SessionRecord, mut attempt: DictationAttemptRecord| {
+            log.attach(&mut attempt);
+            crate::pipeline_attempt::persist_attempt(state, save, rec, attempt)
+        };
     attempt.pipeline_identity = build_pipeline_identity(
         state,
         &cfg,
@@ -1380,20 +1393,22 @@ async fn finish_capture(
         rec.asr_engine = Some(engine_kind.as_str().into());
         let discard = should_discard_short_silent_capture(&rec, &attempt);
         if !discard {
-            write_attempt_debug(
-                &mut rec,
-                &attempt,
-                AttemptDebug {
-                    target: target.as_ref(),
-                    frontmost_before_insert: None,
-                    sample_rate_capture: sample_rate,
-                    num_samples_capture: num_samples,
-                    samples_asr: &[],
-                    rms: 0.0,
-                    peak: 0.0,
-                    notes: vec!["empty capture".into()],
-                },
-            );
+            if !instruction_only {
+                write_attempt_debug(
+                    &mut rec,
+                    &attempt,
+                    AttemptDebug {
+                        target: target.as_ref(),
+                        frontmost_before_insert: None,
+                        sample_rate_capture: sample_rate,
+                        num_samples_capture: num_samples,
+                        samples_asr: &[],
+                        rms: 0.0,
+                        peak: 0.0,
+                        notes: vec!["empty capture".into()],
+                    },
+                );
+            }
             schedule_late_context_archive(late_context_archive.take(), app);
         }
         if let Err(persist_error) = persist_attempt(state, save, &rec, attempt) {
@@ -1427,20 +1442,22 @@ async fn finish_capture(
         rec.asr_engine = Some(engine_kind.as_str().into());
         let discard = should_discard_short_silent_capture(&rec, &attempt);
         if !discard {
-            write_attempt_debug(
-                &mut rec,
-                &attempt,
-                AttemptDebug {
-                    target: target.as_ref(),
-                    frontmost_before_insert: None,
-                    sample_rate_capture: sample_rate,
-                    num_samples_capture: num_samples,
-                    samples_asr: &samples_16k,
-                    rms,
-                    peak,
-                    notes: vec!["near-silent capture rejected before ASR".into()],
-                },
-            );
+            if !instruction_only {
+                write_attempt_debug(
+                    &mut rec,
+                    &attempt,
+                    AttemptDebug {
+                        target: target.as_ref(),
+                        frontmost_before_insert: None,
+                        sample_rate_capture: sample_rate,
+                        num_samples_capture: num_samples,
+                        samples_asr: &samples_16k,
+                        rms,
+                        peak,
+                        notes: vec!["near-silent capture rejected before ASR".into()],
+                    },
+                );
+            }
             schedule_late_context_archive(late_context_archive.take(), app);
         }
         if let Err(persist_error) = persist_attempt(state, save, &rec, attempt) {
@@ -1500,20 +1517,22 @@ async fn finish_capture(
                 mark_attempt_failed(&mut attempt, PipelineStage::Asr, &error, pipeline_started);
                 rec.status = SessionStatus::Failed;
                 rec.asr_engine = Some(asr_engine_str.clone());
-                write_attempt_debug(
-                    &mut rec,
-                    &attempt,
-                    AttemptDebug {
-                        target: target.as_ref(),
-                        frontmost_before_insert: None,
-                        sample_rate_capture: sample_rate,
-                        num_samples_capture: num_samples,
-                        samples_asr: &samples_16k,
-                        rms,
-                        peak,
-                        notes: vec!["ASR failed".into()],
-                    },
-                );
+                if !instruction_only {
+                    write_attempt_debug(
+                        &mut rec,
+                        &attempt,
+                        AttemptDebug {
+                            target: target.as_ref(),
+                            frontmost_before_insert: None,
+                            sample_rate_capture: sample_rate,
+                            num_samples_capture: num_samples,
+                            samples_asr: &samples_16k,
+                            rms,
+                            peak,
+                            notes: vec!["ASR failed".into()],
+                        },
+                    );
+                }
                 if let Err(persist_error) = persist_attempt(state, save, &rec, attempt) {
                     tracing::warn!(error = %persist_error, "failed to persist ASR failure");
                 }
@@ -1596,10 +1615,11 @@ async fn finish_capture(
             }
             if revision.is_some() {
                 let scoped = crate::speech_tools::vocabulary(load_dictionary(state), Some(scene));
-                revision = crate::incremental_revision::Revision::with_vocabulary(
+                revision = crate::incremental_revision::Revision::recorded(
                     cfg.clone(),
                     &intent,
                     Arc::new(scoped),
+                    log.clone(),
                 );
                 if let Some(worker) = revision.as_mut() {
                     worker.meter = meter.clone();
@@ -1989,20 +2009,22 @@ async fn finish_capture(
     rec.pasted = Some(corrected_text.clone());
     rec.asr_engine = Some(asr_engine_label.clone());
     rec.corrector_engine = Some(corrector_engine.clone());
-    write_attempt_debug(
-        &mut rec,
-        &attempt,
-        AttemptDebug {
-            target: target.as_ref(),
-            frontmost_before_insert,
-            sample_rate_capture: sample_rate,
-            num_samples_capture: num_samples,
-            samples_asr: &samples_16k,
-            rms,
-            peak,
-            notes,
-        },
-    );
+    if !instruction_only {
+        write_attempt_debug(
+            &mut rec,
+            &attempt,
+            AttemptDebug {
+                target: target.as_ref(),
+                frontmost_before_insert,
+                sample_rate_capture: sample_rate,
+                num_samples_capture: num_samples,
+                samples_asr: &samples_16k,
+                rms,
+                peak,
+                notes,
+            },
+        );
+    }
     persist_attempt(state, save, &rec, attempt)?;
 
     Ok(TranscribeOutcome {
@@ -2630,10 +2652,11 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
             .map(|cfg| cfg.clone())
             .and_then(|mut cfg| {
                 apply_app_cleanup(&mut cfg, target.as_ref());
-                crate::incremental_revision::Revision::with_vocabulary(
+                crate::incremental_revision::Revision::recorded(
                     cfg,
                     &peek_ui_intent(),
                     vocabulary.clone(),
+                    state.context.revision_log(),
                 )
             })
     } else {
