@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <strong>Latest release: <a href="https://github.com/fakechris/lumen-asr/releases/tag/v0.5.1">v0.5.1</a></strong> (2026-12-30) · <a href="./docs/RELEASE_NOTES.md">What’s new</a> · <a href="https://github.com/fakechris/lumen-asr/releases">All releases</a>
+  <strong>Latest release: <a href="https://github.com/fakechris/lumen-asr/releases/tag/v0.5.2">v0.5.2</a></strong> (2026-12-30) · <a href="./docs/RELEASE_NOTES.md">What’s new</a> · <a href="https://github.com/fakechris/lumen-asr/releases">All releases</a>
 </p>
 
 <p align="center">
@@ -40,11 +40,12 @@
 
 Details and engine choices below.
 
-### What’s new in v0.5.1
+### What’s new in v0.5.2
 
-- **Performance** charts dictation latency, AI requests and reported token usage. Expand a session to see where time went.
-- **macOS insertion** recognizes other apps with similar names and reads terminal pane contents in the background after pasting.
-- **Navigation** restores your last tab or opens History on first use. Clicking the Dock icon keeps the current tab open.
+- **Dictation** buffers audio while connecting and can reuse checked sentences when you finish speaking.
+- **Performance** shows correction reuse trends and compares queued samples with the full recording.
+- **macOS** rechecks focus before pasting. For saved dictations with delivery warnings, you can copy the result or open its history entry.
+- **Settings** shows the desktop release version alongside the build revision.
 
 Full notes: [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md).
 
@@ -353,7 +354,7 @@ not paused; this option does not change the system mute switch.
 
 <p align="right"><a href="#english">English</a> · <a href="#中文">中文</a></p>
 
-**最新版本：[v0.5.1](https://github.com/fakechris/lumen-asr/releases/tag/v0.5.1)**（2026-12-30）· [更新内容](./docs/RELEASE_NOTES.md) · [全部版本](https://github.com/fakechris/lumen-asr/releases)
+**最新版本：[v0.5.2](https://github.com/fakechris/lumen-asr/releases/tag/v0.5.2)**（2026-12-30）· [更新内容](./docs/RELEASE_NOTES.md) · [全部版本](https://github.com/fakechris/lumen-asr/releases)
 
 ### 快速开始
 
@@ -364,11 +365,12 @@ not paused; this option does not change the system mute switch.
 
 细节与引擎选择见下文。
 
-### v0.5.1 更新
+### v0.5.2 更新
 
-- **性能**页可查看听写各阶段的延迟趋势、AI 请求次数和模型返回的 Token 用量。展开单条记录可查看耗时明细。
-- **macOS 写入**修复了名称相近的应用被误判为听写工具自身的问题。终端窗格内容改在粘贴后后台读取。
-- **导航**会恢复上次打开的标签页，首次使用时打开「历史」。点击 Dock 图标会保留当前页。
+- **听写**会在连接期间缓冲音频，松键后可复用已校对的句子。
+- **性能**页新增修正复用趋势，可对比实时入队和完整录音的采样数。
+- **macOS** 在粘贴前再次检查焦点。已保存的听写出现写入警告时，可直接复制结果或打开对应历史记录。
+- **设置**页显示桌面应用的发布版本和构建信息。
 
 完整说明见 [docs/RELEASE_NOTES.md](./docs/RELEASE_NOTES.md)。
 
