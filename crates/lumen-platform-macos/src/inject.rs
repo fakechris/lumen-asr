@@ -195,7 +195,7 @@ fn paste_with_restore_sync(
     }) else {
         return Err(InjectError::NotLanded("focus changed before paste".into()));
     };
-    simulate_cmd_v(route)?;
+    simulate_cmd_v(route, target)?;
 
     if let Some(field) = field.as_ref() {
         // A replacement must never dispatch a second paste.
@@ -236,7 +236,7 @@ fn paste_with_restore_sync(
                         ?route,
                         "paste did not change the focused field; retrying once"
                     );
-                    simulate_cmd_v(route)?;
+                    simulate_cmd_v(route, target)?;
                 }
                 PasteStep::KeepTextOnClipboard => {
                     // Restoring now would erase the only copy of the dictation
@@ -603,8 +603,27 @@ fn browser_keyboard_delivery_requires_verified_target_and_never_repeats() {
     ));
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn can_post_paste(
+    route: PasteRoute,
+    target: Option<u32>,
+    current: impl FnOnce() -> Option<u32>,
+) -> bool {
+    !matches!(route, PasteRoute::Hid) || target.is_none() || current() == target
+}
+
+#[test]
+fn targeted_hid_rechecks_focus_at_dispatch() {
+    use PasteRoute::*;
+    assert!(!can_post_paste(Hid, Some(4), || Some(5)));
+    assert!(!can_post_paste(Hid, Some(4), || None));
+    assert!(can_post_paste(Hid, Some(4), || Some(4)));
+    assert!(can_post_paste(Hid, None, || panic!()));
+    assert!(can_post_paste(Pid(4), Some(4), || panic!()));
+}
+
 /// Simulate ⌘V via CGEvent (requires Accessibility).
-fn simulate_cmd_v(route: PasteRoute) -> Result<(), InjectError> {
+fn simulate_cmd_v(route: PasteRoute, target: Option<u32>) -> Result<(), InjectError> {
     #[cfg(target_os = "macos")]
     {
         use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGKeyCode};
@@ -624,20 +643,25 @@ fn simulate_cmd_v(route: PasteRoute) -> Result<(), InjectError> {
         let down = CGEvent::new_keyboard_event(source.clone(), KEY_V, true)
             .map_err(|_| InjectError::Other("key down failed".into()))?;
         down.set_flags(CGEventFlags::CGEventFlagCommand);
-        post(&down);
-
-        thread::sleep(Duration::from_millis(8));
-
         let up = CGEvent::new_keyboard_event(source, KEY_V, false)
             .map_err(|_| InjectError::Other("key up failed".into()))?;
         up.set_flags(CGEventFlags::CGEventFlagCommand);
+        if !can_post_paste(route, target, || {
+            crate::frontmost_target_native().and_then(|app| app.process_id)
+        }) {
+            return Err(InjectError::NotLanded(
+                "focus changed before key down".into(),
+            ));
+        }
+        post(&down);
+        thread::sleep(Duration::from_millis(8));
         post(&up);
 
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = route;
+        let _ = (route, target);
         Err(InjectError::NotSupported("not macOS".into()))
     }
 }

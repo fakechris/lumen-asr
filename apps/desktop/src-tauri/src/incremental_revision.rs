@@ -333,6 +333,25 @@ impl Cache {
         {
             return None;
         }
+        // A local correction cue can introduce a reference to an older
+        // sentence. Leave that sentence editable in the full transcript.
+        if [
+            "前面",
+            "之前",
+            "刚才",
+            "上上句",
+            "第一句",
+            "开头",
+            "最早",
+            "前一句",
+            "前两句",
+        ]
+        .iter()
+        .any(|reference| correction.contains(reference))
+            || (correction.contains('第') && correction.contains('句'))
+        {
+            return None;
+        }
         let parent = self.parent.as_deref()?;
         let tail = eligible_tail(&parent.source, &parent.answer.result.text, text)?;
         (tail.len() <= MAX_TURN_BYTES).then_some((parent, tail))
@@ -1112,6 +1131,14 @@ mod tests {
         let cache = worker.output.borrow().clone();
         let text = "嗯，会议结束。周二见。不对，周五见。";
         assert_eq!(cache.split(text).unwrap().1, "周二见。不对，周五见。");
+        for cue in [
+            "不对，前面说的会议还没结束。",
+            "说错了，第一句改成会议延期。",
+        ] {
+            let earlier = format!("嗯，会议结束。周二见。{cue}");
+            assert!(cache.split(&earlier).is_none());
+            assert_eq!(cache.timed_out(&earlier).result.text, earlier);
+        }
         assert!(cache
             .split("嗯，会议结束。周二见。取消刚才的安排。")
             .is_none());

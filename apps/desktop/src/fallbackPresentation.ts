@@ -107,6 +107,8 @@ export function recoverySessionId(id?: string, notice?: string | null): string |
   if (!id || !notice) return null;
   return notice.startsWith(PASTE_NOT_LANDED_NOTICE) ||
     notice.includes("无法写入剪贴板") ||
+    notice.includes("复制到剪贴板也失败了") ||
+    notice.startsWith("未插入文字") ||
     notice.startsWith("开始听写时未识别到输入目标") ||
     notice.startsWith("无法确认当前输入目标") ||
     notice.startsWith("目标应用已切换") ||
