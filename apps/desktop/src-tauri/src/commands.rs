@@ -190,7 +190,11 @@ pub fn export_session_transcript(state: State<'_, AppState>, id: String) -> Resu
     let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     let record = with_store(&state, |s| s.get_session(id).map_err(|e| e.to_string()))?
         .ok_or_else(|| "session not found".to_string())?;
-    lumen_core::export_session_transcript(&record)
+    let mut transcript = lumen_core::export_session_transcript(&record);
+    if let Some(provenance) = transcript.provenance.as_mut() {
+        provenance.app_version = Some(env!("LUMEN_DESKTOP_VERSION").into());
+    }
+    transcript
         .to_json_string_pretty()
         .map_err(|e| e.to_string())
 }

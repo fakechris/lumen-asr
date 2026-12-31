@@ -13,6 +13,8 @@ fn emit_build_info() {
 
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=LUMEN_OFFICIAL_BUILD");
+    println!("cargo:rerun-if-env-changed=TAURI_CLI_VERBOSITY");
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=src");
     let version = desktop_version();
@@ -46,25 +48,21 @@ fn emit_build_info() {
     println!("cargo:rustc-env=LUMEN_BUILD_TIME={}", build_timestamp());
 }
 
-// Release packaging writes the tag into tauri.conf.json before Cargo runs.
-// Plain local builds do not run that step, so use a reachable stable tag.
-// A source archive without Git still has the checked-in desktop version.
+// The Tauri CLI sets TAURI_CLI_VERBOSITY even without an explicit --config.
+// In that case the bundle uses tauri.conf.json. Release packaging writes the
+// version there before invoking the CLI. Only plain Cargo builds infer a tag.
 fn desktop_version() -> String {
-    if std::env::var_os("LUMEN_OFFICIAL_BUILD").is_none() {
-        if let Some(tag) = git_output(&[
-            "describe",
-            "--tags",
-            "--abbrev=0",
-            "--match",
-            "v[0-9]*.[0-9]*.[0-9]*",
-            "--exclude",
-            "*-*",
-            "--exclude",
-            "*+*",
-        ]) {
-            if let Some(version) = stable_version(&tag) {
-                return version.to_owned();
-            }
+    if let Ok(overrides) = std::env::var("TAURI_CONFIG") {
+        let config: serde_json::Value =
+            serde_json::from_str(&overrides).expect("invalid TAURI_CONFIG");
+        if let Some(version) = config["version"].as_str() {
+            return version.to_owned();
+        }
+    } else if std::env::var_os("TAURI_CLI_VERBOSITY").is_none()
+        && std::env::var_os("LUMEN_OFFICIAL_BUILD").is_none()
+    {
+        if let Some(version) = local_version() {
+            return version;
         }
     }
     let config: serde_json::Value = serde_json::from_str(include_str!("tauri.conf.json"))
@@ -73,6 +71,20 @@ fn desktop_version() -> String {
         .as_str()
         .expect("missing desktop version")
         .to_owned()
+}
+
+fn local_version() -> Option<String> {
+    // Git globs also match suffixes like "rc1" and extra version components.
+    // Give describe only validated tag names so it can find a stable ancestor.
+    let tags = git_output(&["tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"])?;
+    let mut args = vec!["describe", "--tags", "--abbrev=0"];
+    for tag in tags.lines().filter(|tag| stable_version(tag).is_some()) {
+        args.extend(["--match", tag]);
+    }
+    if args.len() == 3 {
+        return None;
+    }
+    git_output(&args)?.strip_prefix('v').map(str::to_owned)
 }
 
 fn stable_version(tag: &str) -> Option<&str> {
