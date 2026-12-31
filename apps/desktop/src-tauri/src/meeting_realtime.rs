@@ -66,6 +66,7 @@ pub(crate) fn build_meeting_realtime_config(state: &AppState) -> Option<Realtime
         preview_on_pause: false,
         confirmed: None,
         boundaries: None,
+        clock: None,
     })
 }
 

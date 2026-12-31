@@ -317,7 +317,8 @@ pub struct EditLearningEngine {
     feedback: Arc<dyn FeedbackSink>,
     config: EngineConfig,
     active: Mutex<HashMap<Uuid, ActiveSession>>,
-    transition: tokio::sync::Mutex<()>,
+    // Per-surface tickets invalidate slow snapshots when a newer paste wins.
+    transition: tokio::sync::Mutex<HashMap<String, Uuid>>,
     metrics: EngineMetrics,
     persist_evidence_text: std::sync::atomic::AtomicBool,
 }
@@ -413,7 +414,7 @@ impl EditLearningEngine {
             feedback,
             config,
             active: Mutex::new(HashMap::new()),
-            transition: tokio::sync::Mutex::new(()),
+            transition: tokio::sync::Mutex::new(HashMap::new()),
             metrics: EngineMetrics::default(),
             persist_evidence_text: std::sync::atomic::AtomicBool::new(persist_evidence_text),
         }
@@ -446,13 +447,73 @@ impl EditLearningEngine {
         })
     }
 
+    /// Terminal snapshots can require several subprocesses. Keep only the
+    /// identity check and delivery on the critical path. The previous observer
+    /// commits pending edits without taking another terminal snapshot.
+    pub async fn insert_deferred(
+        self: &Arc<Self>,
+        surface: Arc<dyn SurfaceReservation>,
+        executor: Arc<dyn InsertionExecutor>,
+        insertion: ObservedInsertion,
+        on_failure: impl FnOnce(EngineError) + Send + 'static,
+    ) -> Result<(), EngineError> {
+        let mut pending = self.transition.lock().await;
+        let key = surface.descriptor().surface_key.clone();
+        // Reject a moved target before disturbing the previous observation.
+        // Recheck immediately before delivery after any transition wait.
+        self.prepare_surface(&surface).await?;
+        pending.remove(&key);
+        if !self
+            .stop_sessions_for_surface(surface.descriptor(), STOP_ALREADY_INSERTED_SAME_SURFACE)
+            .await
+        {
+            self.metrics
+                .surface_transition_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(EngineError::SurfaceTransitionTimeout);
+        }
+        self.prepare_surface(&surface).await?;
+        let outcome = executor
+            .insert(&insertion.text)
+            .await
+            .map_err(EngineError::Insert)?;
+        let ticket = Uuid::new_v4();
+        pending.insert(key.clone(), ticket);
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let snapshot = surface.snapshot().await;
+            let mut pending = engine.transition.lock().await;
+            if pending.get(&key) != Some(&ticket) {
+                return;
+            }
+            pending.remove(&key);
+            let result = snapshot
+                .map_err(EngineError::Snapshot)
+                .and_then(|snapshot| {
+                    engine.register_snapshot(surface, insertion, outcome, snapshot)
+                });
+            drop(pending);
+            tracing::info!(
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                registered = result.is_ok(),
+                "deferred surface observation completed"
+            );
+            if let Err(error) = result {
+                on_failure(error);
+            }
+        });
+        Ok(())
+    }
+
     pub async fn insert(
         self: &Arc<Self>,
         surface: Arc<dyn SurfaceReservation>,
         executor: Arc<dyn InsertionExecutor>,
         insertion: ObservedInsertion,
     ) -> Result<InsertionReceipt, EngineError> {
-        let _transition = self.transition.lock().await;
+        let mut pending = self.transition.lock().await;
+        pending.remove(&surface.descriptor().surface_key);
         self.prepare_surface(&surface).await?;
         if !self
             .stop_sessions_for_surface(surface.descriptor(), STOP_NEW_INSERTION_SAME_SURFACE)
@@ -482,7 +543,8 @@ impl EditLearningEngine {
         insertion: ObservedInsertion,
         outcome: InsertionOutcome,
     ) -> Result<InsertionReceipt, EngineError> {
-        let _transition = self.transition.lock().await;
+        let mut pending = self.transition.lock().await;
+        pending.remove(&surface.descriptor().surface_key);
         if !self
             .stop_sessions_for_surface(surface.descriptor(), STOP_ALREADY_INSERTED_SAME_SURFACE)
             .await
@@ -503,6 +565,16 @@ impl EditLearningEngine {
         outcome: InsertionOutcome,
     ) -> Result<InsertionReceipt, EngineError> {
         let snapshot = surface.snapshot().await?;
+        self.register_snapshot(surface, insertion, outcome, snapshot)
+    }
+
+    fn register_snapshot(
+        self: &Arc<Self>,
+        surface: Arc<dyn SurfaceReservation>,
+        insertion: ObservedInsertion,
+        outcome: InsertionOutcome,
+        snapshot: SurfaceSnapshot,
+    ) -> Result<InsertionReceipt, EngineError> {
         let locator = RangeLocator::from_post_insert(
             &snapshot.text,
             &insertion.text,
@@ -1051,7 +1123,15 @@ impl EditLearningEngine {
                 }
             }
             let snapshot_started = Instant::now();
-            let snapshot = match surface.snapshot().await {
+            let poll = tokio::select! {
+                biased;
+                _ = stop.wake.notified() => {
+                    next_poll = Duration::ZERO;
+                    continue;
+                }
+                snapshot = surface.snapshot() => snapshot,
+            };
+            let snapshot = match poll {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     if stop.signal.load(Ordering::Acquire) != STOP_RUNNING {
@@ -2371,6 +2451,104 @@ mod tests {
             context_chars: 16,
             persist_evidence_text: true,
         }
+    }
+
+    struct SlowPane {
+        inner: Arc<StaticSurface>,
+        reads: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SurfaceReservation for SlowPane {
+        fn descriptor(&self) -> &SurfaceDescriptor {
+            self.inner.descriptor()
+        }
+        async fn snapshot(&self) -> Result<SurfaceSnapshot, SurfaceError> {
+            self.reads.notify_one();
+            self.release.notified().await;
+            self.inner.snapshot().await
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_and_active_pane_reads_do_not_block_or_attach_to_later_pastes() {
+        let engine = Arc::new(EditLearningEngine::new(
+            Arc::new(MemoryRepository::default()),
+            Arc::new(RecordingFeedback::default()),
+            fast_config(),
+        ));
+        let pane = Arc::new(SlowPane {
+            inner: surface("slow-pane"),
+            reads: Default::default(),
+            release: Default::default(),
+        });
+        let paste = |text: &'static str| {
+            engine.insert_deferred(
+                pane.clone(),
+                Arc::new(AppendExecutor {
+                    surface: pane.inner.clone(),
+                }),
+                ObservedInsertion {
+                    dictation_session_id: Uuid::new_v4(),
+                    attempt_id: Uuid::new_v4(),
+                    text: text.into(),
+                },
+                |_| panic!("unexpected observation failure"),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            paste("first").await.unwrap();
+            pane.reads.notified().await;
+            paste(" second").await.unwrap();
+            pane.reads.notified().await;
+            assert_eq!(engine.observability().sessions_started, 0);
+            pane.release.notify_waiters();
+            pane.reads.notified().await; // second session polling, first must be discarded
+            assert_eq!(engine.observability().sessions_started, 1);
+            paste(" third").await.unwrap();
+            assert_eq!(engine.observability().same_surface_sessions_finalized, 1);
+            assert_eq!(&*pane.inner.text.lock(), "first second third");
+        })
+        .await
+        .expect("paste waited on a blocked pane read");
+    }
+
+    #[tokio::test]
+    async fn deferred_snapshot_failure_reports_once_without_repeating_delivery() {
+        let engine = Arc::new(EditLearningEngine::new(
+            Arc::new(MemoryRepository::default()),
+            Arc::new(RecordingFeedback::default()),
+            fast_config(),
+        ));
+        let pane = surface("unavailable");
+        pane.available.store(false, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        engine
+            .insert_deferred(
+                pane.clone(),
+                Arc::new(AppendExecutor {
+                    surface: pane.clone(),
+                }),
+                ObservedInsertion {
+                    dictation_session_id: Uuid::new_v4(),
+                    attempt_id: Uuid::new_v4(),
+                    text: "once".into(),
+                },
+                move |error| tx.send(error).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            EngineError::Snapshot(_)
+        ));
+        assert_eq!(&*pane.text.lock(), "once");
+        assert_eq!(engine.observability().sessions_started, 0);
+        assert!(engine.transition.lock().await.is_empty());
     }
 
     #[tokio::test]

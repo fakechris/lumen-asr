@@ -44,6 +44,7 @@ fn target_rate(provider: &str) -> u32 {
 
 #[derive(Debug, Clone)]
 pub struct RealtimeConfig {
+    pub(crate) clock: Option<StreamClock>,
     pub provider: String,
     pub api_key: String,
     /// Volcengine 旧版控制台 App ID（新版控制台留空）.
@@ -74,6 +75,7 @@ impl Default for RealtimeConfig {
             preview_on_pause: false,
             confirmed: None,
             boundaries: None,
+            clock: None,
         }
     }
 }
@@ -552,6 +554,7 @@ impl RealtimeSession {
         let (tx, rx) = mpsc::channel(64);
 
         let request_json = volc_payload(config);
+        let clock = config.clock.clone();
         let confirmed = config.confirmed.clone();
         let boundaries = config.boundaries.clone();
         let adaptive = config.preview_on_pause;
@@ -629,6 +632,18 @@ impl RealtimeSession {
                             let _ = tx.send(RealtimeEvent::Done).await;
                             break;
                         } else if !text.trim().is_empty() {
+                            if let Some(clock) = &clock {
+                                if let Some(end) = parsed
+                                    .payload
+                                    .pointer("/result/utterances")
+                                    .and_then(|rows| rows.as_array())
+                                    .and_then(|rows| rows.last())
+                                    .and_then(|row| row.get("end_time"))
+                                    .and_then(|v| v.as_u64())
+                                {
+                                    clock.lag(end);
+                                }
+                            }
                             if let Some(sender) = confirmed.as_ref() {
                                 if let Some(mut prefix) = confirmed_prefix(&parsed.payload) {
                                     if adaptive {
@@ -1308,9 +1323,95 @@ impl LinearResampler {
 /// Live-partial callback (capsule preview); `None` disables it.
 type PartialSink = Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct StreamClock {
+    start: std::time::Instant,
+    samples: std::sync::Arc<parking_lot::Mutex<StreamSamples>>,
+}
+
+#[derive(Debug, Default)]
+struct StreamSamples {
+    capture_start: Option<std::time::Instant>,
+    last_update: Option<u64>,
+    last_end: u64,
+    data: lumen_core::performance::StreamTiming,
+}
+
+impl StreamClock {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            samples: Default::default(),
+        }
+    }
+    pub(crate) fn capture_started(&self) {
+        self.samples.lock().capture_start = Some(std::time::Instant::now());
+    }
+    fn update(&self) {
+        let ms = self.start.elapsed().as_millis() as u64;
+        let mut s = self.samples.lock();
+        let previous = s.last_update.replace(ms);
+        let data = &mut s.data;
+        let first = *data.first_partial_ms.get_or_insert(ms);
+        if let Some(previous) = previous {
+            data.max_gap_ms = Some(
+                data.max_gap_ms
+                    .unwrap_or_default()
+                    .max(ms.saturating_sub(previous)),
+            );
+            data.mean_gap_ms = Some(ms.saturating_sub(first) as f64 / data.updates as f64);
+        }
+        data.updates += 1;
+    }
+    // Only count advancing provider timestamps. Old utterances may be
+    // repeated in every cumulative preview, including during silence.
+    fn lag(&self, end: u64) {
+        let mut s = self.samples.lock();
+        let Some(origin) = s.capture_start else {
+            return;
+        };
+        let now = origin.elapsed().as_millis() as u64;
+        if end <= s.last_end || end > now {
+            return;
+        }
+        s.last_end = end;
+        let data = &mut s.data;
+        let mean = data.mean_lag_ms.unwrap_or_default();
+        data.lag_samples += 1;
+        data.mean_lag_ms = Some(mean + ((now - end) as f64 - mean) / data.lag_samples as f64);
+    }
+    pub(crate) fn snapshot(&self) -> lumen_core::performance::StreamTiming {
+        self.samples.lock().data.clone()
+    }
+}
+
+#[test]
+fn stream_clock_ignores_duplicate_and_invalid_audio_cursors() {
+    let mut clock = StreamClock::new();
+    clock.start -= Duration::from_secs(2);
+    clock.update();
+    clock.lag(1);
+    assert_eq!(clock.snapshot().lag_samples, 0);
+    clock.capture_started();
+    clock.lag(1500);
+    assert_eq!(clock.snapshot().lag_samples, 0);
+    clock.samples.lock().capture_start = Some(clock.start);
+    clock.lag(1500);
+    clock.lag(1500);
+    clock.lag(1200);
+    clock.lag(u64::MAX);
+    assert_eq!(clock.snapshot().lag_samples, 1);
+    assert!(clock.snapshot().mean_lag_ms.unwrap() >= 500.);
+    assert_eq!(clock.snapshot().mean_gap_ms, None);
+    clock.update();
+    assert_eq!(clock.snapshot().updates, 2);
+    assert!(clock.snapshot().mean_gap_ms.is_some());
+}
+
 /// Handle to one live realtime dictation run. The owning task pumps the mic
 /// tap into the session and finishes it on `end`.
 pub struct RealtimeHandle {
+    pub(crate) clock: StreamClock,
     pub(crate) revision: Option<crate::incremental_revision::Revision>,
     pub two_pass: bool,
     pub provider: String,
@@ -1337,7 +1438,7 @@ impl RealtimeHandle {
 /// chunks, tracks the latest partial, and on `end` flushes and finishes the
 /// session.
 pub fn spawn_realtime_run(
-    config: RealtimeConfig,
+    mut config: RealtimeConfig,
     tap: std::sync::mpsc::Receiver<lumen_asr::LiveChunk>,
     on_partial: PartialSink,
 ) -> RealtimeHandle {
@@ -1350,7 +1451,23 @@ pub fn spawn_realtime_run(
     let collected = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let collected_for_task = std::sync::Arc::clone(&collected);
     let collected_for_merge = std::sync::Arc::clone(&collected_for_task);
-    let on_partial = on_partial.clone();
+    let clock = StreamClock::new();
+    {
+        let mut stats = clock.samples.lock();
+        stats.data.two_pass = config.two_pass;
+        stats.data.incremental = config.confirmed.is_some();
+        stats.data.pause_preview = config.preview_on_pause && stats.data.incremental;
+    }
+    config.clock = Some(clock.clone());
+    let observer = clock.clone();
+    let on_partial: PartialSink = Some(std::sync::Arc::new(move |text: &str| {
+        if !text.trim().is_empty() {
+            observer.update();
+        }
+        if let Some(sink) = &on_partial {
+            sink(text);
+        }
+    }));
     tokio::spawn(async move {
         let pump = run_pump(
             config,
@@ -1384,6 +1501,7 @@ pub fn spawn_realtime_run(
         let _ = outcome_tx.send(outcome);
     });
     RealtimeHandle {
+        clock,
         revision: None,
         two_pass,
         provider,
@@ -1635,7 +1753,12 @@ async fn run_pump_inner(
             if let Some(sender) = preview {
                 offer_preview(text, sender, true);
             }
-            *partial.lock() = text.clone();
+            let mut previous = partial.lock();
+            if *previous == *text {
+                return;
+            }
+            previous.clone_from(text);
+            drop(previous);
             if let Some(sink) = on_partial.as_ref() {
                 sink(text);
             }

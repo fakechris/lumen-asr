@@ -1,3 +1,4 @@
+import { PerformancePanel } from "./PerformancePanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, type AsrModelStatus, type MeetingAppCatalog } from "./api";
@@ -168,6 +169,13 @@ const NAV: { id: TabId; label: string; icon: IconName; title: string; blurb: str
     icon: "history",
     title: "历史",
     blurb: "核对文本 · 复制 · 必要时重识别",
+  },
+  {
+    id: "performance",
+    label: "性能",
+    icon: "wave",
+    title: "听写性能",
+    blurb: "本机历史 · 仅统计已保存且完成的首次听写",
   },
   {
     id: "dictionary",
@@ -1248,6 +1256,7 @@ export default function App() {
               />
             )}
 
+            {tab === "performance" && <PerformancePanel />}
             {tab === "history" && (
               <HistoryPanel
                 sessions={sessions}

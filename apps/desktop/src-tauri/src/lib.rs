@@ -780,6 +780,7 @@ pub fn run() {
             commands::app_health,
             commands::build_info,
             commands::list_sessions,
+            commands::dictation_performance,
             commands::get_session,
             commands::list_session_attempts,
             commands::list_context_snapshots,

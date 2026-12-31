@@ -5,6 +5,7 @@
 mod export;
 mod meeting;
 mod meeting_detection;
+pub mod performance;
 mod session;
 mod types;
 

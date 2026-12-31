@@ -2,7 +2,9 @@
 
 mod meeting;
 mod meeting_search;
+mod performance;
 mod schema;
+pub use performance::PerformanceRow;
 
 pub use meeting::{EnrollConflictRecord, NewEnrollConflict};
 pub use meeting_search::{
@@ -384,6 +386,8 @@ impl Default for PipelineInputs {
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PipelineMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<lumen_core::performance::DictationTiming>,
     pub schema_version: u32,
     pub audio_duration_ms: u64,
     pub preprocess_ms: f64,
@@ -408,6 +412,7 @@ pub struct PipelineMetrics {
 #[derive(Deserialize)]
 #[serde(default)]
 struct PipelineMetricsDeserialize {
+    timing: Option<lumen_core::performance::DictationTiming>,
     schema_version: u32,
     audio_duration_ms: u64,
     preprocess_ms: f64,
@@ -431,6 +436,7 @@ impl Default for PipelineMetricsDeserialize {
     fn default() -> Self {
         let current = PipelineMetrics::default();
         Self {
+            timing: None,
             schema_version: current.schema_version,
             audio_duration_ms: current.audio_duration_ms,
             preprocess_ms: current.preprocess_ms,
@@ -465,6 +471,7 @@ impl<'de> Deserialize<'de> for PipelineMetrics {
             }
         });
         Ok(Self {
+            timing: value.timing,
             schema_version: value.schema_version,
             audio_duration_ms: value.audio_duration_ms,
             preprocess_ms: value.preprocess_ms,
@@ -488,6 +495,7 @@ impl<'de> Deserialize<'de> for PipelineMetrics {
 impl Default for PipelineMetrics {
     fn default() -> Self {
         Self {
+            timing: None,
             schema_version: 3,
             audio_duration_ms: 0,
             preprocess_ms: 0.0,

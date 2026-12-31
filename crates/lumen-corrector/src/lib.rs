@@ -3,6 +3,7 @@
 //! Product rule: **models are required for correction quality**.
 //! Rules only normalize; on model failure we fail-soft to preprocessed text.
 
+pub mod meter;
 mod openai_compat;
 mod preprocess;
 

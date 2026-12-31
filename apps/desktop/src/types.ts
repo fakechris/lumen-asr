@@ -394,6 +394,7 @@ export type EditLearningObservability = {
 export type TabId =
   | "record"
   | "meeting"
+  | "performance"
   | "overview"
   | "history"
   | "dictionary"
