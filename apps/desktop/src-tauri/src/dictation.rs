@@ -2595,6 +2595,24 @@ fn load_dictionary(state: &AppState) -> Vec<lumen_dictionary::DictionaryEntry> {
         .unwrap_or_default()
 }
 
+/// Personal-dictionary hotwords for a batch dictation request, using the same
+/// scene-aware vocabulary as the live realtime path.
+fn dictation_dictionary_hotwords(state: &AppState) -> Vec<String> {
+    let target = TARGET.lock().ok().and_then(|guard| guard.clone());
+    let cfg = state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let scene = cfg.output.speech_tools.scene(
+        target.as_ref().and_then(|t| t.bundle_id.as_deref()),
+        target.as_ref().and_then(|t| t.name.as_deref()),
+        None,
+    );
+    let vocabulary = crate::speech_tools::vocabulary(load_dictionary(state), scene);
+    crate::speech_tools::hints(&vocabulary)
+}
+
 #[cfg(test)]
 fn realtime_hotwords_from_entries(entries: &[lumen_dictionary::DictionaryEntry]) -> Vec<String> {
     crate::speech_tools::hints(&crate::speech_tools::vocabulary(entries.to_vec(), None))
@@ -2945,7 +2963,9 @@ async fn run_cloud_asr_with_local_hedge(
     let local_kind = local_hedge_engine_kind(state);
     let configured = Duration::from_secs(asr_cfg.timeout_secs.max(30));
     let deadline = cloud_asr_hedge_deadline(configured, local_kind.is_some());
-    let cloud_outcome = transcribe_cloud_asr(provider, asr_cfg, samples_16k, deadline).await;
+    let hotwords = dictation_dictionary_hotwords(state);
+    let cloud_outcome =
+        transcribe_cloud_asr(provider, asr_cfg, samples_16k, deadline, &hotwords).await;
     match cloud_outcome {
         Ok(result) => Ok(AsrRun {
             result,
@@ -3040,8 +3060,9 @@ async fn transcribe_cloud_asr(
     asr_cfg: &AsrServiceConfig,
     samples: &[f32],
     deadline: Duration,
+    hotwords: &[String],
 ) -> Result<AsrResult, String> {
-    let engine = build_cloud_asr_engine(provider, asr_cfg)?;
+    let engine = build_cloud_asr_engine(provider, asr_cfg, hotwords)?;
     transcribe_recording(provider, engine, samples, deadline).await
 }
 
@@ -3118,6 +3139,7 @@ fn openai_diarize_model_override(model: &str) -> Option<String> {
 pub(crate) fn build_cloud_asr_engine(
     provider: &str,
     asr_cfg: &AsrServiceConfig,
+    hotwords: &[String],
 ) -> Result<Arc<dyn AsrEngine>, String> {
     let timeout = Duration::from_secs(asr_cfg.timeout_secs.max(30));
     match provider {
@@ -3168,7 +3190,7 @@ pub(crate) fn build_cloud_asr_engine(
                 timeout,
                 smooth_level: asr_cfg.qwen_smooth_level,
                 smooth_prompt: asr_cfg.qwen_smooth_prompt.clone(),
-                ..AliyunQwenAsrConfig::default()
+                hotwords: hotwords.to_vec(),
             })
             .map_err(|e| e.to_string())?;
             Ok(Arc::new(eng))

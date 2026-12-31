@@ -433,6 +433,31 @@ impl AsrServiceConfig {
 }
 
 impl AsrServiceConfig {
+    /// Migrate settings saved from the pre-streaming Aliyun Qwen preset: the
+    /// old preset used `wss://dashscope.aliyuncs.com/api-ws/v1/realtime` with
+    /// model `qwen-audio-asr`, which now speaks the wrong protocol/model.
+    /// Only exact legacy values are rewritten; custom endpoints/models stay.
+    fn migrate_legacy_qwen_preset(&mut self) -> bool {
+        const LEGACY_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
+        const LEGACY_MODEL: &str = "qwen-audio-asr";
+        if self.provider.trim().to_ascii_lowercase() != "aliyun_qwen" {
+            return false;
+        }
+        let Some(preset) = crate::provider_presets::asr_preset_by_id("aliyun_qwen") else {
+            return false;
+        };
+        let mut changed = false;
+        if self.base_url.trim() == LEGACY_URL {
+            self.base_url = preset.base_url;
+            changed = true;
+        }
+        if self.model.trim() == LEGACY_MODEL {
+            self.model = preset.default_model;
+            changed = true;
+        }
+        changed
+    }
+
     fn migrate_legacy_model_dir(&mut self) {
         let legacy = self.model_dir.trim().to_owned();
         if legacy.is_empty() {
@@ -1274,7 +1299,8 @@ impl AppConfig {
                 Ok(mut c) => {
                     ensure_default_intents(&mut c.hotkey);
                     c.asr.migrate_legacy_model_dir();
-                    let mut needs_save = c.apply_platform_fallbacks();
+                    let mut needs_save = c.asr.migrate_legacy_qwen_preset();
+                    needs_save |= c.apply_platform_fallbacks();
                     needs_save |= c.ensure_llm_profiles();
                     needs_save |= c.adopt_active_llm_profile();
                     if let Some(store) = store {
@@ -2637,6 +2663,38 @@ timeout_secs = 60
             "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
         );
         assert_eq!(switched.asr.model, "qwen-audio-4-asr-streaming");
+    }
+
+    #[test]
+    fn legacy_qwen_preset_url_and_model_are_migrated_on_load() {
+        let path = temp_config_path("legacy-qwen");
+        fs::write(
+            &path,
+            "[asr]\nprovider = 'aliyun_qwen'\nbase_url = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime'\nmodel = 'qwen-audio-asr'\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(
+            loaded.asr.base_url,
+            "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+        );
+        assert_eq!(loaded.asr.model, "qwen-audio-4-asr-streaming");
+        let _ = fs::remove_file(&path);
+
+        // Custom endpoint or model values must be preserved untouched.
+        let path = temp_config_path("custom-qwen");
+        fs::write(
+            &path,
+            "[asr]\nprovider = 'aliyun_qwen'\nbase_url = 'wss://ws-abc.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference'\nmodel = 'my-custom-model'\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(
+            loaded.asr.base_url,
+            "wss://ws-abc.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+        );
+        assert_eq!(loaded.asr.model, "my-custom-model");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

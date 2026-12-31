@@ -89,7 +89,9 @@ pub(crate) fn build_meeting_transcribe_engine(
         });
     }
 
-    let primary = crate::dictation::build_cloud_asr_engine(provider, &asr_cfg)?;
+    // Meeting turns carry their hotwords on each `AsrRequest` from
+    // `MeetingOptions.hotwords`, so the engine-level fallback stays empty.
+    let primary = crate::dictation::build_cloud_asr_engine(provider, &asr_cfg, &[])?;
     tracing::info!(
         provider,
         turn_concurrency = MEETING_TURN_CONCURRENCY,

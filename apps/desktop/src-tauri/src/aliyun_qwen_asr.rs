@@ -125,22 +125,34 @@ impl AsrEngine for AliyunQwenAsr {
             qwen_smooth_prompt: self.config.smooth_prompt.clone(),
             ..Default::default()
         };
-        let mut session = crate::realtime_asr::RealtimeSession::open(&realtime_config)
-            .await
-            .map_err(AsrError::Inference)?;
+        let timeout = self.config.timeout;
         let pcm = pcm16_bytes(&samples);
-        // ~100 ms per frame at 16 kHz mono (3200 bytes) per the docs.
-        for chunk in pcm.chunks(3200) {
-            session
-                .send_audio(chunk)
+        // One overall deadline covers connection setup, upload, and final
+        // result collection; a stalled handshake/upload must not block meeting
+        // transcription past the configured timeout.
+        let flow = async move {
+            let mut session = crate::realtime_asr::RealtimeSession::open(&realtime_config)
                 .await
                 .map_err(AsrError::Inference)?;
-            tokio::task::yield_now().await;
-        }
-        let outcome = tokio::time::timeout(self.config.timeout, session.finish())
+            // ~100 ms per frame at 16 kHz mono (3200 bytes) per the docs.
+            for chunk in pcm.chunks(3200) {
+                session
+                    .send_audio(chunk)
+                    .await
+                    .map_err(AsrError::Inference)?;
+                tokio::task::yield_now().await;
+            }
+            // The batch adapter can wait up to its overall deadline for
+            // task-finished instead of the 10 s live idle default.
+            session
+                .with_finish_timeout(timeout)
+                .finish()
+                .await
+                .map_err(AsrError::Inference)
+        };
+        let outcome = tokio::time::timeout(timeout, flow)
             .await
-            .map_err(|_| AsrError::Inference("aliyun_qwen timeout".into()))?
-            .map_err(AsrError::Inference)?;
+            .map_err(|_| AsrError::Inference("aliyun_qwen timeout".into()))??;
         let text = outcome.text;
         let mut result = AsrResult::new(text, AsrEngineId::Other);
         result.engine_label = ENGINE_LABEL.into();

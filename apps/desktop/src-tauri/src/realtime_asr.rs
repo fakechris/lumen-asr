@@ -156,6 +156,8 @@ pub struct RealtimeSession {
     seq: i32,
     /// Aliyun Qwen only: the task_id shared by run-task and finish-task.
     task_id: String,
+    /// Idle deadline while draining final results in `finish_with`.
+    finish_timeout: Duration,
 }
 
 impl RealtimeSession {
@@ -170,6 +172,14 @@ impl RealtimeSession {
 
     pub fn sample_rate(&self) -> u32 {
         target_rate(&self.provider)
+    }
+
+    /// Override the per-event idle deadline used while draining final results
+    /// in [`Self::finish_with`] (default 10 s). Batch adapters pass their
+    /// overall request deadline so a slow decode is not cut short.
+    pub fn with_finish_timeout(mut self, timeout: Duration) -> Self {
+        self.finish_timeout = timeout;
+        self
     }
 
     /// Send one chunk of interleaved-free mono PCM16 little-endian bytes.
@@ -267,13 +277,18 @@ impl RealtimeSession {
         // mid-speech utterances back in).
         self.commit_phase
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let deadline = Duration::from_secs(10);
+        let deadline = self.finish_timeout;
         let mut outcome = RealtimeOutcome::default();
         let mut text_parts: Vec<String> = Vec::new();
+        let mut completed = false;
+        let mut timed_out = false;
         loop {
             let event = match tokio::time::timeout(deadline, self.events.recv()).await {
                 Ok(event) => event,
-                Err(_) => break, // safety net only
+                Err(_) => {
+                    timed_out = true;
+                    break; // safety net only (Qwen turns this into a failure below)
+                }
             };
             let Some(event) = event else { break };
             on_event(&event);
@@ -284,9 +299,23 @@ impl RealtimeSession {
                         text_parts.push(text.trim().to_string());
                     }
                 }
-                RealtimeEvent::Done => break,
+                RealtimeEvent::Done => {
+                    completed = true;
+                    break;
+                }
                 RealtimeEvent::Failed { message } => return Err(message),
             }
+        }
+        if provider == "aliyun_qwen" && !completed {
+            // Qwen defines `task-finished` (Done) as completion. A socket close
+            // or idle expiry before it may have delivered only a prefix, so
+            // callers must see an error and fall back to recovery instead of
+            // accepting a partial transcript as success.
+            return Err(if timed_out {
+                "qwen realtime: timed out waiting for task-finished".into()
+            } else {
+                "qwen realtime: stream ended before task-finished".into()
+            });
         }
         outcome.text = join_utterances(&provider, &text_parts);
         Ok(outcome)
@@ -545,6 +574,7 @@ impl RealtimeSession {
             events: rx,
             seq: 0,
             task_id: String::new(),
+            finish_timeout: Duration::from_secs(10),
         })
     }
 
@@ -734,6 +764,7 @@ impl RealtimeSession {
             events: rx,
             seq: 1,
             task_id: String::new(),
+            finish_timeout: Duration::from_secs(10),
         })
     }
 
@@ -821,7 +852,7 @@ impl RealtimeSession {
                                 message: format!("ws read: {error}"),
                             })
                             .await;
-                        break;
+                        return;
                     }
                 };
                 let text = match frame {
@@ -879,7 +910,13 @@ impl RealtimeSession {
                 }
             }
             if !finished {
-                let _ = tx.send(RealtimeEvent::Done).await;
+                // Only `task-finished` is completion; a close before it may
+                // leave the transcript incomplete.
+                let _ = tx
+                    .send(RealtimeEvent::Failed {
+                        message: "qwen realtime: stream ended before task-finished".into(),
+                    })
+                    .await;
             }
         });
 
@@ -890,6 +927,7 @@ impl RealtimeSession {
             events: rx,
             seq: 0,
             task_id,
+            finish_timeout: Duration::from_secs(10),
         })
     }
 }
@@ -987,6 +1025,11 @@ fn aliyun_qwen_run_task(task_id: &str, model: &str, config: &RealtimeConfig) -> 
     let mut parameters = serde_json::Map::new();
     parameters.insert("format".into(), Value::from("pcm"));
     parameters.insert("sample_rate".into(), Value::from(16_000));
+    // Keep long silent stretches alive (default false closes the socket) and
+    // ask for intermediate previews explicitly (the documented default varies
+    // by region; the parser already handles per-sentence partial events).
+    parameters.insert("heartbeat".into(), Value::Bool(true));
+    parameters.insert("intermediate_result_enabled".into(), Value::Bool(true));
     if let Some(code) = qwen_language_hint(&config.language) {
         parameters.insert("language_hints".into(), json!([code]));
     }
@@ -1601,6 +1644,8 @@ mod tests {
         assert_eq!(parameters["disfluency_removal_enabled"], true);
         assert_eq!(parameters["smooth_level"], 3);
         assert!(parameters.get("smooth_prompt").is_none());
+        assert_eq!(parameters["heartbeat"], true);
+        assert_eq!(parameters["intermediate_result_enabled"], true);
         assert_eq!(body["payload"]["input"], serde_json::json!({}));
     }
 
@@ -2861,22 +2906,40 @@ async fn run_meeting_pump_inner(
             }
         }
 
-        // Flush tail + finish: collect any remaining utterances.
+        // Flush tail + finish: collect any remaining utterances, including
+        // those delivered during the final drain. They are preserved even when
+        // finish reports an error (e.g. Qwen closed before task-finished), and
+        // the error is returned so diagnostics record the failure.
         if !pcm16_buffer.is_empty() {
             let _ = session.send_audio(&pcm16_buffer).await;
         }
-        let outcome = session.finish().await;
-        if let Ok(out) = outcome {
-            // The finish's text_parts are post-commit utterances; add them.
-            if !out.text.trim().is_empty() {
-                let end_seconds = clock.now_seconds();
-                utterances.lock().push(RealtimeUtterance {
-                    track: track.to_string(),
-                    start_seconds: last_utterance_end,
-                    end_seconds,
-                    text: out.text.trim().to_string(),
-                });
-            }
+        let outcome = {
+            let mut forward = |event: &RealtimeEvent| {
+                if let RealtimeEvent::Utterance { text } = event {
+                    let text = text.trim().to_string();
+                    if text.is_empty() {
+                        return;
+                    }
+                    let end_seconds = clock.now_seconds();
+                    let start_seconds = last_utterance_end.max(0.0);
+                    last_utterance_end = end_seconds;
+                    utterances.lock().push(RealtimeUtterance {
+                        track: track.to_string(),
+                        start_seconds,
+                        end_seconds,
+                        text,
+                    });
+                }
+            };
+            session.finish_with(&[], &mut forward).await
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(
+                track,
+                %error,
+                "meeting realtime finish failed; keeping collected utterances"
+            );
+            return Err(format!("finish: {error}"));
         }
         Ok(())
     }
@@ -3321,6 +3384,11 @@ mod two_pass_tests {
             assert_eq!(run["payload"]["model"], QWEN_DEFAULT_MODEL);
             assert_eq!(run["payload"]["parameters"]["vocabulary"]["Lumen"], 5);
             assert_eq!(run["payload"]["parameters"]["smooth_level"], 2);
+            assert_eq!(run["payload"]["parameters"]["heartbeat"], true);
+            assert_eq!(
+                run["payload"]["parameters"]["intermediate_result_enabled"],
+                true
+            );
             let task_id = run["header"]["task_id"].as_str().unwrap().to_string();
             ws.send(Message::Text(
                 json!({
@@ -3403,6 +3471,121 @@ mod two_pass_tests {
             .unwrap();
         assert_eq!(outcome.text, "你好。世界。");
         assert_eq!(outcome.input_samples, 1600);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aliyun_qwen_close_before_task_finished_is_an_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |_req: &Request, res: Response| Ok(res))
+                    .await
+                    .unwrap();
+            let run_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => text.to_string(),
+                other => panic!("expected run-task text frame, got {other:?}"),
+            };
+            let run: serde_json::Value = serde_json::from_str(&run_text).unwrap();
+            let task_id = run["header"]["task_id"].as_str().unwrap().to_string();
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "task-started", "task_id": task_id},
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Binary(_) => {}
+                    Message::Text(text) => {
+                        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        assert_eq!(value["header"]["action"], "finish-task");
+                        break;
+                    }
+                    Message::Close(_) => panic!("closed before finish-task"),
+                    _ => {}
+                }
+            }
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "result-generated"},
+                    "payload": {"output": {"sentence": {
+                        "sentence_id": 1,
+                        "sentence_end": true,
+                        "text": "只有一半。"
+                    }}}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Close without sending task-finished: the prefix must not count
+            // as a completed transcript.
+            ws.close(None).await.unwrap();
+        });
+        let config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: "test-key".into(),
+            base_url: format!("ws://{addr}"),
+            ..Default::default()
+        };
+        let mut session = RealtimeSession::open(&config).await.expect("open");
+        session.send_audio(&[0u8; 320]).await.expect("send");
+        let error = session.finish().await.err().expect("must fail");
+        assert!(error.contains("task-finished"), "{error}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aliyun_qwen_finish_timeout_is_an_error() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |_req: &Request, res: Response| Ok(res))
+                    .await
+                    .unwrap();
+            let run_text = match ws.next().await.unwrap().unwrap() {
+                Message::Text(text) => text.to_string(),
+                other => panic!("expected run-task text frame, got {other:?}"),
+            };
+            let run: serde_json::Value = serde_json::from_str(&run_text).unwrap();
+            let task_id = run["header"]["task_id"].as_str().unwrap().to_string();
+            ws.send(Message::Text(
+                json!({
+                    "header": {"event": "task-started", "task_id": task_id},
+                    "payload": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Hold the socket open without ever sending task-finished; the
+            // client's finish deadline must surface an error and close.
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let config = RealtimeConfig {
+            provider: "aliyun_qwen".into(),
+            api_key: "test-key".into(),
+            base_url: format!("ws://{addr}"),
+            ..Default::default()
+        };
+        let session = RealtimeSession::open(&config).await.expect("open");
+        let error = session
+            .with_finish_timeout(Duration::from_millis(100))
+            .finish()
+            .await
+            .err()
+            .expect("must fail");
+        assert!(error.contains("timed out"), "{error}");
         server.await.unwrap();
     }
 

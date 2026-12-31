@@ -3158,6 +3158,12 @@ async fn process_meeting_pipeline(
     let opts = MeetingOptions {
         max_speakers: Some(DEFAULT_MAX_SPEAKERS),
         correction: meeting_correction_dict(&store),
+        // Best-effort dictionary hints for cloud engines that accept provider
+        // hotwords (e.g. Aliyun Qwen vocabulary); local engines may ignore them.
+        hotwords: {
+            let entries = store.list_dictionary().unwrap_or_default();
+            lumen_dictionary::select_hotword_terms(&entries, lumen_dictionary::MEETING_HOTWORDS)
+        },
         cleanup_transcript,
         // Hide mic-track echo duplicates of remote speech (speakerphone
         // pickup) from the final transcript; multi-evidence and fail-open, so
