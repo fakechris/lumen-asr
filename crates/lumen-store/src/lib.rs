@@ -3871,13 +3871,15 @@ mod tests {
         setup.save_session(&session).unwrap();
         drop(setup);
 
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let handles = (0..2)
-            .map(|_| {
-                let path = path.clone();
+        // Open both independent connections before spawning either writer.
+        // A setup failure must never strand the other writer at the barrier.
+        let writers = [Store::open(&path).unwrap(), Store::open(&path).unwrap()];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers.len()));
+        let handles = writers
+            .into_iter()
+            .map(|store| {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
-                    let store = Store::open(path).unwrap();
                     barrier.wait();
                     for _ in 0..25 {
                         store

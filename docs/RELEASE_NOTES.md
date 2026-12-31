@@ -1,15 +1,16 @@
-## Lumen ASR v0.5.1 — 2026-12-30
+## Lumen ASR v0.5.2 — 2026-12-30
 
-### Dictation performance
+### Dictation and correction
 
-- Open Performance to compare live transcription, AI correction and text insertion over time. Filter by engine or model and inspect individual sessions. Older sessions may lack detailed timings. Token counts depend on the model provider reporting usage.
-- On macOS, pasting into a supported terminal pane checks its identity before delivery and reads the pane contents in the background afterward. A slow observation no longer holds up completion.
-- Fixed a macOS issue where dictation could fall back to the clipboard in apps with similar names even when focus stayed in place.
+- Realtime dictation buffers audio while connecting. If the buffer fills, dictation falls back to the complete recording.
+- Adaptive correction can reuse a sentence still being checked when you release the hotkey. An immediate spoken correction can reopen the previous sentence.
+- Performance shows how often correction reused a complete result or a prefix. Expand a session to compare queued and recorded sample counts.
 
-### Navigation
+### Text delivery and version reporting
 
-- Lumen restores the last tab and defaults to History when no saved tab is available.
-- Reopening the window from the Dock keeps the current tab. If a meeting has finished, use the meeting banner to open it.
+- On macOS, dictation checks focus just before posting a targeted system paste. Supported Electron editors receive a single paste attempt. Terminal insertion skips a redundant check when no previous observation is active.
+- When a saved dictation shows a delivery warning, check the destination first. You can copy the text again or open the history entry from the main window.
+- Settings, build information and transcript exports now use the desktop release version.
 
 ## Desktop installation notes
 
