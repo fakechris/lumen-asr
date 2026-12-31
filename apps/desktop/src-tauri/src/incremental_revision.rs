@@ -1,10 +1,12 @@
 //! Session-local cleanup. Only confirmed, matching sentence boundaries can
 //! contribute a prefix. Pause previews are opt-in and checked against the final.
 use crate::config::{AppConfig, VolcDictationMode};
+use crate::context_capture::CorrectorContextProjection;
 use crate::corrector_svc::{run_identity, run_with_turn, CorrectorRunIdentity, DictationTurn};
 use lumen_core::performance::RevisionReuse;
 use lumen_corrector::{CorrectOutcome, CorrectorFallbackReason};
 use lumen_prompts::IntentSpec;
+use lumen_store::{ContextStageUsage, PipelineStage};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -383,6 +385,7 @@ type Writer = dyn Fn(uuid::Uuid, Vec<String>, &[u8]) -> Result<lumen_store::Cont
 pub(crate) struct UsageLog {
     pub id: uuid::Uuid,
     writer: Option<Arc<Writer>>,
+    pub screen: Arc<std::sync::OnceLock<Option<CorrectorContextProjection>>>,
     usages: Arc<std::sync::Mutex<Vec<lumen_store::ContextStageUsage>>>,
 }
 impl Default for UsageLog {
@@ -390,6 +393,7 @@ impl Default for UsageLog {
         Self {
             id: uuid::Uuid::new_v4(),
             writer: None,
+            screen: Default::default(),
             usages: Default::default(),
         }
     }
@@ -407,22 +411,25 @@ impl UsageLog {
         }
     }
     fn record(&self, entries: &[lumen_dictionary::DictionaryEntry], text: &str) -> Option<usize> {
-        use lumen_store::{ContextStageUsage, PipelineStage};
         let dict = crate::corrector_svc::dictionary_context(entries, text);
         if dict.terms.is_empty() && dict.replacements.is_empty() {
             return None;
         }
         let projection = serde_json::to_vec(&dict).ok()?;
+        self.persist(
+            vec!["personal_dictionary".into()],
+            &projection,
+            "dictionary_provenance_persistence_failed",
+        )
+    }
+    fn persist(&self, mut sources: Vec<String>, projection: &[u8], failure: &str) -> Option<usize> {
         let mut log = self.usages.lock().ok()?;
         let index = log.len();
-        let sources = vec![
-            "personal_dictionary".to_string(),
-            format!("revision_{index}"),
-        ];
+        sources.push(format!("revision_{index}"));
         let usage = self
             .writer
             .as_ref()
-            .and_then(|write| write(self.id, sources.clone(), &projection).ok());
+            .and_then(|write| write(self.id, sources.clone(), projection).ok());
         if let Some(usage) = usage {
             log.push(usage);
             Some(index)
@@ -431,11 +438,29 @@ impl UsageLog {
                 stage: PipelineStage::Corrector,
                 sources,
                 captured: true,
-                not_used_reason: Some("dictionary_provenance_persistence_failed".into()),
+                not_used_reason: Some(failure.into()),
                 ..Default::default()
             });
             None
         }
+    }
+    fn context(&self, cfg: &AppConfig) -> Option<(usize, String)> {
+        if !cfg.context.enabled || !cfg.corrector.use_captured_context {
+            return None;
+        }
+        // Pin one immutable input for the lifetime of the prefix cache.
+        let view = self.screen.get_or_init(|| None).as_ref()?;
+        let sources = view.source_names();
+        if sources.is_empty() {
+            return None;
+        }
+        let json = view.to_model_json().ok()?;
+        let index = self.persist(
+            sources,
+            json.as_bytes(),
+            "captured_context_provenance_persistence_failed",
+        )?;
+        Some((index, json))
     }
     fn sent(&self, index: usize) {
         if let Ok(mut log) = self.usages.lock() {
@@ -484,23 +509,24 @@ async fn revise(
     } else {
         &[]
     };
+    let context = log.context(config);
     let mut answer = run_with_turn(
         config,
         turn,
         disclosed,
         IntentSpec::Default,
-        None,
+        context.as_ref().map(|(_, json)| json.as_str()),
         Some(DictationTurn { previous }),
+        || {
+            for index in recorded
+                .into_iter()
+                .chain(context.as_ref().map(|(i, _)| *i))
+            {
+                log.sent(index);
+            }
+        },
     )
     .await;
-    if let Some(index) = recorded {
-        if !matches!(
-            answer.result.fallback_reason,
-            Some(CorrectorFallbackReason::BuildFailed)
-        ) {
-            log.sent(index);
-        }
-    }
     if answer.result.model_applied {
         let revised = answer.result.text.trim();
         let echo = previous
@@ -806,8 +832,35 @@ impl Revision {
         self.input.clone()
     }
 
+    pub fn bind_final(
+        &mut self,
+        cfg: &AppConfig,
+        intent: &IntentSpec,
+        view: Option<&CorrectorContextProjection>,
+    ) {
+        if !cfg.corrector.use_captured_context || !cfg.context.enabled {
+            return;
+        }
+        let final_view = view.cloned();
+        if self.log.screen.set(final_view.clone()).is_ok()
+            || self.log.screen.get() == Some(&final_view)
+        {
+            return;
+        }
+        // A late or more restrictive snapshot must not reuse an unrelated preview.
+        let log = UsageLog {
+            screen: Arc::new(std::sync::OnceLock::from(final_view)),
+            ..self.log.clone()
+        };
+        if let Some(mut fresh) = Self::recorded(cfg.clone(), intent, self.vocabulary.clone(), log) {
+            fresh.meter = self.meter.clone();
+            *self = fresh;
+        }
+    }
     pub fn matches(&self, config: &AppConfig, intent: &IntentSpec) -> bool {
         enabled(config, intent)
+            && self.snapshot.corrector.use_captured_context == config.corrector.use_captured_context
+            && self.snapshot.context.enabled == config.context.enabled
             && self.snapshot.asr.volc_dictation_mode == config.asr.volc_dictation_mode
             && self.identity == run_identity(config, IntentSpec::Default)
             && self.snapshot.corrector.active_profile_id == config.corrector.active_profile_id
@@ -1088,6 +1141,67 @@ mod tests {
             messages
         });
         (cfg, task)
+    }
+
+    #[tokio::test]
+    async fn screen_is_bound_to_preview_and_final_only_after_sealing() {
+        for (enabled, seal) in [(true, true), (true, false), (false, true)] {
+            let (mut cfg, server) = mock(vec!["查看文档。"]).await;
+            cfg.corrector.use_captured_context = enabled;
+            let view = CorrectorContextProjection {
+                visible_text: vec!["OrchidScreen".into()],
+                ..Default::default()
+            };
+            let log = UsageLog::new(move |_, sources, bytes| {
+                assert!(std::str::from_utf8(bytes).unwrap().contains("OrchidScreen"));
+                if !seal {
+                    return Err("unavailable".into());
+                }
+                Ok(lumen_store::ContextStageUsage {
+                    sources,
+                    selected: true,
+                    ..Default::default()
+                })
+            });
+            log.screen.set(Some(view.clone())).unwrap();
+            let mut w = Revision::recorded(
+                cfg.clone(),
+                &IntentSpec::Default,
+                Default::default(),
+                log.clone(),
+            )
+            .unwrap();
+            submit(&mut w, "查看文档。", false).await;
+            w.bind_final(&cfg, &IntentSpec::Default, Some(&view));
+            let _ = w.finish(&cfg, "查看文档。").await;
+            assert_eq!(
+                server.await.unwrap()[0].contains("OrchidScreen"),
+                enabled && seal
+            );
+            assert_eq!(
+                log.usages.lock().unwrap().iter().any(|u| u.sent),
+                enabled && seal
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn late_screen_invalidates_context_free_preview() {
+        let (mut cfg, server) = mock(vec!["查看文档。", "查看文档。"]).await;
+        cfg.corrector.use_captured_context = true;
+        let mut worker = Revision::start(cfg.clone(), &IntentSpec::Default).unwrap();
+        submit(&mut worker, "查看文档。", false).await;
+        worker.bind_final(
+            &cfg,
+            &IntentSpec::Default,
+            Some(&CorrectorContextProjection {
+                visible_text: vec!["LateScreen".into()],
+                ..Default::default()
+            }),
+        );
+        let _ = worker.finish(&cfg, "查看文档。").await;
+        let sent = server.await.unwrap();
+        assert!(!sent[0].contains("LateScreen") && sent[1].contains("LateScreen"));
     }
 
     #[tokio::test]

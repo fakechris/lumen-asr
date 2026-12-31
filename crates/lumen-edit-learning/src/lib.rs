@@ -96,6 +96,15 @@ pub struct TargetHint {
     pub process_id: Option<u32>,
 }
 
+impl SurfaceDescriptor {
+    fn is_pane(&self) -> bool {
+        matches!(
+            self.adapter_kind.as_str(),
+            "herdr_pane_v1" | "tmux_pane_v1" | "zellij_pane_v1"
+        )
+    }
+}
+
 pub trait SurfaceAdapter: Send + Sync {
     fn reserve(&self, target: &TargetHint) -> Result<Arc<dyn SurfaceReservation>, SurfaceError>;
 }
@@ -224,7 +233,7 @@ pub trait EditLearningRepository: Send + Sync {
     fn save_proposals_with_feedback(
         &self,
         records: &[LearningProposalRecord],
-        notice: &FeedbackNotice,
+        notice: &mut FeedbackNotice,
     ) -> Result<(), RepositoryError>;
     /// Persist an observation failure and its user-facing notice atomically.
     fn save_observation_failure_with_feedback(
@@ -306,6 +315,8 @@ pub enum EngineError {
     Snapshot(#[from] SurfaceError),
     #[error("could not locate inserted text in target surface")]
     InsertedTextNotFound,
+    #[error("a later insertion superseded the pending observation")]
+    ObservationSuperseded,
     #[error("prior edit-learning sessions did not stop before insertion")]
     SurfaceTransitionTimeout,
     #[error(transparent)]
@@ -376,6 +387,7 @@ struct EngineMetrics {
 
 #[derive(Debug, Clone)]
 struct RangeLocator {
+    wrap: Option<&'static str>,
     original_text: String,
     left_context: String,
     right_context: String,
@@ -447,9 +459,9 @@ impl EditLearningEngine {
         })
     }
 
-    /// Terminal snapshots can require several subprocesses. Keep only the
-    /// identity check and delivery on the critical path. The previous observer
-    /// commits pending edits without taking another terminal snapshot.
+    /// Read a newly pasted value off the delivery path. Native editors can
+    /// take a last snapshot before the next paste. Terminals flush pending
+    /// edits without a blocking subprocess on the delivery path.
     pub async fn insert_deferred(
         self: &Arc<Self>,
         surface: Arc<dyn SurfaceReservation>,
@@ -473,8 +485,15 @@ impl EditLearningEngine {
             // A moved target must leave the previous observer intact.
             self.prepare_surface(&surface).await?;
             pending.remove(&key);
+            // Only the direct AX adapter can finish a final synchronous
+            // read. Unknown or subprocess-backed surfaces must not block.
+            let stop = if surface.descriptor().adapter_kind == "macos_ax_direct_v1" {
+                STOP_NEW_INSERTION_SAME_SURFACE
+            } else {
+                STOP_ALREADY_INSERTED_SAME_SURFACE
+            };
             if !self
-                .stop_sessions_for_surface(surface.descriptor(), STOP_ALREADY_INSERTED_SAME_SURFACE)
+                .stop_sessions_for_surface(surface.descriptor(), stop)
                 .await
             {
                 self.metrics
@@ -488,23 +507,46 @@ impl EditLearningEngine {
             .insert(&insertion.text)
             .await
             .map_err(EngineError::Insert)?;
+        let native = surface.descriptor().adapter_kind == "macos_ax_direct_v1";
         let ticket = Uuid::new_v4();
         pending.insert(key.clone(), ticket);
         let engine = self.clone();
         tokio::spawn(async move {
             let start = Instant::now();
-            let snapshot = surface.snapshot().await;
-            let mut pending = engine.transition.lock().await;
-            if pending.get(&key) != Some(&ticket) {
-                return;
-            }
-            pending.remove(&key);
-            let result = snapshot
-                .map_err(EngineError::Snapshot)
-                .and_then(|snapshot| {
-                    engine.register_snapshot(surface, insertion, outcome, snapshot)
-                });
-            drop(pending);
+            // A paste receipt can precede the next render. Only reread the
+            // reserved surface. A newer insertion invalidates this ticket.
+            let mut delays = [100, 280].into_iter();
+            let result = loop {
+                let snapshot = surface.snapshot().await;
+                let mut pending = engine.transition.lock().await;
+                if pending.get(&key) != Some(&ticket) {
+                    if native {
+                        break Err(EngineError::ObservationSuperseded);
+                    }
+                    return;
+                }
+                let retry = match &snapshot {
+                    Ok(view) => engine.locate(&surface, &insertion, view).is_none(),
+                    Err(error) => error.kind == SurfaceErrorKind::TemporarilyUnavailable,
+                };
+                if let Some(delay) = delays.next().filter(|_| retry) {
+                    drop(pending);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if engine.transition.lock().await.get(&key) != Some(&ticket) {
+                        if native {
+                            break Err(EngineError::ObservationSuperseded);
+                        }
+                        return;
+                    }
+                    continue;
+                }
+                pending.remove(&key);
+                break snapshot
+                    .map_err(EngineError::Snapshot)
+                    .and_then(|snapshot| {
+                        engine.register_snapshot(surface, insertion, outcome, snapshot)
+                    });
+            };
             tracing::info!(
                 elapsed_ms = start.elapsed().as_millis() as u64,
                 registered = result.is_ok(),
@@ -579,6 +621,22 @@ impl EditLearningEngine {
         self.register_snapshot(surface, insertion, outcome, snapshot)
     }
 
+    fn locate(
+        &self,
+        surface: &Arc<dyn SurfaceReservation>,
+        insertion: &ObservedInsertion,
+        snapshot: &SurfaceSnapshot,
+    ) -> Option<RangeLocator> {
+        let pane = surface.descriptor().is_pane();
+        RangeLocator::for_surface(
+            &snapshot.text,
+            &insertion.text,
+            snapshot.selection.as_ref(),
+            self.config.context_chars,
+            pane,
+        )
+    }
+
     fn register_snapshot(
         self: &Arc<Self>,
         surface: Arc<dyn SurfaceReservation>,
@@ -586,13 +644,9 @@ impl EditLearningEngine {
         outcome: InsertionOutcome,
         snapshot: SurfaceSnapshot,
     ) -> Result<InsertionReceipt, EngineError> {
-        let locator = RangeLocator::from_post_insert(
-            &snapshot.text,
-            &insertion.text,
-            snapshot.selection.as_ref(),
-            self.config.context_chars,
-        )
-        .ok_or(EngineError::InsertedTextNotFound)?;
+        let locator = self
+            .locate(&surface, &insertion, &snapshot)
+            .ok_or(EngineError::InsertedTextNotFound)?;
 
         let descriptor = surface.descriptor();
         let now = Utc::now();
@@ -1499,7 +1553,7 @@ impl EditLearningEngine {
             .filter(|proposal| proposal.kind == "term")
             .count();
         let replacement_count = proposals.len().saturating_sub(term_count);
-        let notice = FeedbackNotice {
+        let mut notice = FeedbackNotice {
             id: Uuid::new_v4(),
             edit_session_id: record.id,
             kind: if replacement_count > 0 {
@@ -1518,7 +1572,7 @@ impl EditLearningEngine {
         };
         if let Err(error) = self
             .repository
-            .save_proposals_with_feedback(&proposals, &notice)
+            .save_proposals_with_feedback(&proposals, &mut notice)
         {
             self.metrics
                 .persistence_failures
@@ -1536,6 +1590,9 @@ impl EditLearningEngine {
         self.metrics
             .proposals_created
             .fetch_add(proposals.len() as u64, Ordering::Relaxed);
+        if notice.acknowledged_at.is_some() {
+            return true;
+        }
         self.metrics
             .feedback_enqueued
             .fetch_add(1, Ordering::Relaxed);
@@ -1859,6 +1916,40 @@ impl RangeLocator {
         }
     }
 
+    fn unwrap_rows(field: &str, separator: &str) -> String {
+        field
+            .lines()
+            .map(|line| line.trim_matches([' ', '\t']))
+            .collect::<Vec<_>>()
+            .join(separator)
+    }
+
+    fn for_surface(
+        field: &str,
+        inserted: &str,
+        selection: Option<&TextRange>,
+        context: usize,
+        pane: bool,
+    ) -> Option<Self> {
+        if !pane || inserted.contains(['\r', '\n']) || inserted.chars().count() < 20 {
+            return Self::from_post_insert(field, inserted, selection, context);
+        }
+        // Keep matching deterministic across terminal reflow. Never guess
+        // between repeated text in scrollback or use a partial suffix.
+        for separator in ["", " "] {
+            let normalized = Self::unwrap_rows(field, separator);
+            if normalized.matches(inserted).count() > 1 {
+                return None;
+            }
+            if let Some(mut locator) = Self::from_post_insert(&normalized, inserted, None, context)
+            {
+                locator.wrap = Some(separator);
+                return Some(locator);
+            }
+        }
+        None
+    }
+
     fn from_post_insert(
         field_text: &str,
         inserted_text: &str,
@@ -1888,6 +1979,7 @@ impl RangeLocator {
         let left_context = take_last_chars(&field_text[..start], context_chars);
         let right_context = take_first_chars(&field_text[end..], context_chars);
         Some(Self {
+            wrap: None,
             original_text: inserted_text.to_owned(),
             left_context,
             right_context,
@@ -1895,6 +1987,21 @@ impl RangeLocator {
     }
 
     fn project(&self, field_text: &str) -> Option<String> {
+        let normalized = self.wrap.map(|sep| Self::unwrap_rows(field_text, sep));
+        if let (Some(sep), Some(view)) = (self.wrap, normalized.as_deref()) {
+            if !view.contains(&self.original_text) {
+                let alternate =
+                    Self::unwrap_rows(field_text, if sep.is_empty() { " " } else { "" });
+                if alternate.matches(&self.original_text).count() == 1 {
+                    let mut plain = self.clone();
+                    plain.wrap = None;
+                    if plain.project(&alternate).as_deref() == Some(self.original_text.as_str()) {
+                        return Some(self.original_text.clone());
+                    }
+                }
+            }
+        }
+        let field_text = normalized.as_deref().unwrap_or(field_text);
         if self.left_context.is_empty() && self.right_context.is_empty() {
             // The insertion occupied the whole field. An empty value is the
             // semantic boundary used by chat/search inputs after submit; never
@@ -1998,8 +2105,68 @@ fn proposals_from_revision(
     original_text: &str,
     revision: &EditRevisionRecord,
 ) -> Vec<LearningProposalRecord> {
+    let edited = revision.after_text.trim();
+    let original = original_text.trim();
+    let separator = |c: char| "，。！？；、,;!?\n".contains(c);
+    let left = original
+        .trim_end_matches(separator)
+        .split(separator)
+        .collect::<Vec<_>>();
+    let right = edited
+        .trim_end_matches(separator)
+        .split(separator)
+        .collect::<Vec<_>>();
+    if left.len() != right.len() {
+        return vec![];
+    }
+    let mut rows = Vec::new();
+    for (before, after) in left.into_iter().zip(right) {
+        let (before, after) = (before.trim(), after.trim());
+        if before == after || before.is_empty() || after.is_empty() {
+            continue;
+        }
+        let is_number =
+            |c: char| c.is_numeric() || "零〇一二三四五六七八九十百千万亿两".contains(c);
+        if before
+            .chars()
+            .filter(|c| !is_number(*c))
+            .eq(after.chars().filter(|c| !is_number(*c)))
+        {
+            continue;
+        }
+        if let Some(added) = after.strip_prefix(before) {
+            let added = added.trim();
+            let camel = after
+                .split_whitespace()
+                .next_back()
+                .unwrap_or_default()
+                .as_bytes()
+                .windows(2)
+                .any(|ab| ab[0].is_ascii_lowercase() && ab[1].is_ascii_uppercase());
+            if !added.is_ascii()
+                || !(looks_specialized(added) || camel)
+                || !looks_learnable_term(added)
+            {
+                continue;
+            }
+        }
+        rows.extend(proposals_for_span(before, after, revision));
+        if rows.len() > 6 {
+            return vec![];
+        }
+    }
+    rows.sort_by(|a, b| a.payload_json.cmp(&b.payload_json));
+    rows.dedup_by(|a, b| a.payload_json == b.payload_json);
+    rows
+}
+
+fn proposals_for_span(
+    original_text: &str,
+    edited: &str,
+    revision: &EditRevisionRecord,
+) -> Vec<LearningProposalRecord> {
     let before = tokens(original_text);
-    let after = tokens(&revision.after_text);
+    let after = tokens(edited);
     if before == after || after.is_empty() {
         return Vec::new();
     }
@@ -2022,7 +2189,7 @@ fn proposals_from_revision(
     // ASR duplicate beside the correctly spelled acronym).
     if added.is_empty() && !removed.is_empty() {
         for token in &after {
-            if before.contains(token) && looks_specialized(token) {
+            if before.contains(token) && token.is_ascii() && looks_specialized(token) {
                 proposals.push(term_proposal(token, revision, 0.68, now));
             }
         }
@@ -2057,7 +2224,49 @@ fn proposals_from_revision(
         return proposals;
     }
 
-    let candidates = lumen_dictionary::candidates_from_edit(original_text, &revision.after_text);
+    let candidates = lumen_dictionary::candidates_from_edit(original_text, edited);
+    // Preserve the misheard form alongside a corrected name. A single
+    // changed Han character alone is too broad for a replacement rule.
+    if let Some((from, to)) = candidates
+        .iter()
+        .find_map(|c| Some((c.from_text.as_deref()?, c.to_text.as_deref()?)))
+    {
+        let (from, to) = (from.trim(), to.trim());
+        if from
+            .chars()
+            .chain(to.chars())
+            .any(|c| ('一'..='鿿').contains(&c))
+        {
+            if from.is_empty() || to.is_empty() || !learnable_span(from) || !learnable_span(to) {
+                return vec![];
+            }
+            if from.chars().count() == 1 && to.chars().count() == 1 {
+                if let Some((prefix, suffix)) = original_text.split_once(from) {
+                    if let Some(first) = prefix.chars().next_back().filter(|c| {
+                        ('一'..='鿿').contains(c) && !"的了在把请用开是和到为从".contains(*c)
+                    }) {
+                        if edited == format!("{prefix}{to}{suffix}")
+                            && (original_text.chars().count() == 2
+                                || ["系统", "平台", "项目", "服务", "模型", "公司"]
+                                    .iter()
+                                    .any(|end| suffix.starts_with(end)))
+                        {
+                            return vec![replacement_proposal(
+                                &format!("{first}{from}"),
+                                &format!("{first}{to}"),
+                                revision,
+                                0.78,
+                                now,
+                            )];
+                        }
+                    }
+                }
+            }
+            if from.chars().count() >= 2 && to.chars().count() >= 2 {
+                return vec![replacement_proposal(from, to, revision, 0.8, now)];
+            }
+        }
+    }
     let learnable_terms = candidates
         .iter()
         .filter_map(|candidate| candidate.term.as_deref())
@@ -2112,6 +2321,21 @@ fn single_ascii_token_replacement<'a>(
     (is_ascii_token(from) && is_ascii_token(to)).then_some((from, to))
 }
 
+fn learnable_span(value: &str) -> bool {
+    let count = value.chars().count();
+    let valid = value
+        .chars()
+        .all(|c| c.is_alphanumeric() || "._+-".contains(c));
+    valid
+        && value.chars().any(char::is_alphabetic)
+        && count <= if value.is_ascii() { 48 } else { 8 }
+        && ![
+            "这个", "我们", "那个", "就是", "然后", "一下", "可以", "需要", "不要", "不能",
+        ]
+        .iter()
+        .any(|w| value.contains(w))
+}
+
 fn looks_learnable_term(value: &str) -> bool {
     let value = value.trim();
     let count = value.chars().count();
@@ -2124,7 +2348,7 @@ fn looks_learnable_term(value: &str) -> bool {
             || ('\u{f900}'..='\u{faff}').contains(&character)
     });
     if has_cjk {
-        return true;
+        return learnable_span(value);
     }
     if count < 2
         || !value
@@ -2323,7 +2547,7 @@ mod tests {
         fn save_proposals_with_feedback(
             &self,
             records: &[LearningProposalRecord],
-            notice: &FeedbackNotice,
+            notice: &mut FeedbackNotice,
         ) -> Result<(), RepositoryError> {
             if self.fail_proposal_batch.load(Ordering::Relaxed) {
                 return Err(RepositoryError::Unavailable("test batch failure".into()));
@@ -3350,6 +3574,99 @@ mod tests {
         assert_eq!(revisions.last().unwrap().trigger, "reverted_to_original");
         assert_eq!(revisions.last().unwrap().after_text, "draft");
         assert_eq!(engine.observability().proposals_superseded, 1);
+    }
+
+    #[test]
+    fn long_pane_text_survives_reflow_without_guessing_or_changing_editor_semantics() {
+        let text = "open the green folder before lunch";
+        let locator = RangeLocator::for_surface(text, text, None, 64, true).unwrap();
+        assert_eq!(
+            locator
+                .project("open the green\nfolder before lunch")
+                .as_deref(),
+            Some(text)
+        );
+        let original = format!(
+            "{}星合{}",
+            "请核对这部分文字".repeat(10),
+            "之后再提交".repeat(14)
+        );
+        let wrap = |s: &str, width: usize| {
+            let rows = s
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(width)
+                .map(|row| row.iter().collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\r\n  ");
+            format!("提示 > {rows}\n状态栏")
+        };
+        let field = wrap(&original, 31);
+        let locator = RangeLocator::for_surface(&field, &original, None, 64, true).unwrap();
+        let changed = original.replace("星合", "星河");
+        assert_eq!(locator.project(&wrap(&changed, 39)), Some(changed));
+        assert!(RangeLocator::for_surface(&field, &original, None, 64, false).is_none());
+        assert!(
+            RangeLocator::for_surface(&format!("{field}\n{field}"), &original, None, 64, true)
+                .is_none()
+        );
+        assert!(RangeLocator::for_surface("只剩屏幕尾部", &original, None, 64, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn deferred_read_retries_without_repeating_paste() {
+        let engine = Arc::new(EditLearningEngine::new(
+            Arc::new(MemoryRepository::default()),
+            Arc::new(RecordingFeedback::default()),
+            fast_config(),
+        ));
+        let pane = surface("late");
+        pane.available.store(false, Ordering::Relaxed);
+        engine
+            .insert_deferred(
+                pane.clone(),
+                Arc::new(AppendExecutor {
+                    surface: pane.clone(),
+                }),
+                ObservedInsertion {
+                    dictation_session_id: Uuid::new_v4(),
+                    attempt_id: Uuid::new_v4(),
+                    text: "once".into(),
+                },
+                |_| panic!("unexpected failure"),
+            )
+            .await
+            .unwrap();
+        wait_until(|| pane.snapshots.load(Ordering::Relaxed) > 0).await;
+        pane.available.store(true, Ordering::Relaxed);
+        wait_until(|| engine.observability().sessions_started == 1).await;
+        assert_eq!(&*pane.text.lock(), "once");
+    }
+
+    #[test]
+    fn ignore_prose_and_keep_separate_corrections() {
+        for (a, b) in [
+            ("会议安排", "会议安排我们这个再看看"),
+            ("开始时间是三点", "开始时间是四点"),
+            ("打开文件", "打开文件。然后我们讨论一下"),
+        ] {
+            assert!(proposals_from_revision(a, &test_revision(b)).is_empty());
+        }
+        let rows = proposals_from_revision(
+            "请打开星合系统，然后切换到云周平台。",
+            &test_revision("请打开星河系统，然后切换到云舟平台。"),
+        );
+        assert_eq!(rows.len(), 2);
+        let mixed =
+            proposals_from_revision("请打开星河编辑器", &test_revision("请打开OrchidDB编辑器。"));
+        assert_eq!(mixed.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&mixed[0].payload_json).unwrap();
+        assert_eq!(payload["fromText"], "星河");
+        assert_eq!(payload["toText"], "OrchidDB");
+        for row in rows {
+            assert_eq!(row.kind, "replacement");
+            assert!(!row.payload_json.contains("然后"));
+        }
     }
 
     #[test]

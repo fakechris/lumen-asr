@@ -409,37 +409,51 @@ impl ContextRecorder {
         session_id
     }
 
-    pub(crate) fn revision_log(&self) -> crate::incremental_revision::UsageLog {
-        let Some(capture_id) = self
+    pub(crate) fn revision_log(&self, use_context: bool) -> crate::incremental_revision::UsageLog {
+        let Some((capture_id, session)) = self
             .active
             .lock()
             .ok()
-            .and_then(|active| active.as_ref().map(|a| a.capture_id.0))
+            .and_then(|active| active.as_ref().map(|a| (a.capture_id.0, a.session.clone())))
         else {
             return Default::default();
         };
         let root = self.root.clone();
         let sealer = self.sealer.clone();
         let lock = self.persistence_lock.clone();
-        crate::incremental_revision::UsageLog::new(move |attempt_id, sources, projection| {
-            persist_stage_usage(
-                &root,
-                sealer.as_deref(),
-                &lock,
-                StageUsageInput {
-                    capture_id: Some(capture_id),
-                    attempt_id,
-                    stage: PipelineStage::Corrector,
-                    sources,
-                    projection: Some(projection),
-                    captured: true,
-                    selected: true,
-                    consumed: false,
-                    sent: false,
-                    not_used_reason: None,
-                },
-            )
-        })
+        let log =
+            crate::incremental_revision::UsageLog::new(move |attempt_id, sources, projection| {
+                persist_stage_usage(
+                    &root,
+                    sealer.as_deref(),
+                    &lock,
+                    StageUsageInput {
+                        capture_id: Some(capture_id),
+                        attempt_id,
+                        stage: PipelineStage::Corrector,
+                        sources,
+                        projection: Some(projection),
+                        captured: true,
+                        selected: true,
+                        consumed: false,
+                        sent: false,
+                        not_used_reason: None,
+                    },
+                )
+            });
+        if let Some(session) =
+            session.filter(|_| use_context && self.enabled && self.sealer.is_some())
+        {
+            let screen = log.screen.clone();
+            let deadline = Instant::now() + self.freeze_deadline;
+            tauri::async_runtime::spawn(async move {
+                let snapshot = session.snapshot(deadline).await;
+                if snapshot.manifest.all_requested_sources_terminal() {
+                    let _ = screen.set(corrector_projection(&snapshot.manifest));
+                }
+            });
+        }
+        log
     }
 
     pub fn take_active(&self) -> Option<ActiveContextCapture> {

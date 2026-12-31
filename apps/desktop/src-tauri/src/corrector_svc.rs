@@ -260,7 +260,7 @@ pub async fn run_correct_with_intent_and_context(
     intent: IntentSpec,
     context_json: Option<&str>,
 ) -> CorrectOutcome {
-    run_with_turn(app, text, entries, intent, context_json, None).await
+    run_with_turn(app, text, entries, intent, context_json, None, || {}).await
 }
 
 pub(crate) async fn run_with_turn(
@@ -270,6 +270,7 @@ pub(crate) async fn run_with_turn(
     intent: IntentSpec,
     context_json: Option<&str>,
     turn: Option<DictationTurn<'_>>,
+    on_dispatch: impl FnOnce(),
 ) -> CorrectOutcome {
     let dict = dictionary_context(entries, text);
     let input: PromptBuildInput = app.corrector_prompt_input(intent.clone());
@@ -293,6 +294,7 @@ pub(crate) async fn run_with_turn(
     let temperature = level.temperature();
     match build_with_turn(&app.corrector, turn) {
         Ok(c) => {
+            on_dispatch();
             correct_with_policy(
                 c.as_ref(),
                 text,

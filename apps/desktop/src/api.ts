@@ -490,6 +490,17 @@ export const api = {
     invoke<EditLearningFeedback[]>("list_edit_learning_feedback", { limit }),
   acknowledgeEditLearningFeedback: (noticeId: string) =>
     invoke<void>("acknowledge_edit_learning_feedback", { noticeId }),
+  editLearningInbox: () =>
+    invoke<{
+      items: LearningProposal[];
+      attempts: number;
+      tracked: number;
+      edited: number;
+      suggested: number;
+      pending: number;
+      confirmed: number;
+      rejected: number;
+    }>("edit_learning_inbox"),
   listEditLearningProposals: (editSessionId: string) =>
     invoke<LearningProposal[]>("list_edit_learning_proposals", { editSessionId }),
   decideEditLearningProposal: (proposalId: string, decision: "rejected") =>

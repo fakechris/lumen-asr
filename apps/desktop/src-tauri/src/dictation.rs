@@ -1691,9 +1691,10 @@ async fn finish_capture(
             model_applied: false,
             fallback_reason: None,
         }
-    } else if let Some(worker) =
+    } else if let Some(mut worker) =
         revision.filter(|r| r.matches(&cfg, &intent) && !enhanced_text.trim().is_empty())
     {
+        worker.bind_final(&cfg, &intent, captured_context.as_ref());
         let start = Instant::now();
         let answer = meter
             .scope(worker.finish_after(&cfg, &enhanced_text, pipeline_started.elapsed()))
@@ -2652,11 +2653,14 @@ fn maybe_start_realtime(state: &AppState, app: Option<&AppHandle>) {
             .map(|cfg| cfg.clone())
             .and_then(|mut cfg| {
                 apply_app_cleanup(&mut cfg, target.as_ref());
+                let log = state
+                    .context
+                    .revision_log(cfg.corrector.use_captured_context);
                 crate::incremental_revision::Revision::recorded(
                     cfg,
                     &peek_ui_intent(),
                     vocabulary.clone(),
-                    state.context.revision_log(),
+                    log,
                 )
             })
     } else {
