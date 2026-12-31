@@ -315,6 +315,8 @@ pub enum EngineError {
     Snapshot(#[from] SurfaceError),
     #[error("could not locate inserted text in target surface")]
     InsertedTextNotFound,
+    #[error("a later insertion superseded the pending observation")]
+    ObservationSuperseded,
     #[error("prior edit-learning sessions did not stop before insertion")]
     SurfaceTransitionTimeout,
     #[error(transparent)]
@@ -505,6 +507,7 @@ impl EditLearningEngine {
             .insert(&insertion.text)
             .await
             .map_err(EngineError::Insert)?;
+        let native = surface.descriptor().adapter_kind == "macos_ax_direct_v1";
         let ticket = Uuid::new_v4();
         pending.insert(key.clone(), ticket);
         let engine = self.clone();
@@ -517,6 +520,9 @@ impl EditLearningEngine {
                 let snapshot = surface.snapshot().await;
                 let mut pending = engine.transition.lock().await;
                 if pending.get(&key) != Some(&ticket) {
+                    if native {
+                        break Err(EngineError::ObservationSuperseded);
+                    }
                     return;
                 }
                 let retry = match &snapshot {
@@ -527,6 +533,9 @@ impl EditLearningEngine {
                     drop(pending);
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     if engine.transition.lock().await.get(&key) != Some(&ticket) {
+                        if native {
+                            break Err(EngineError::ObservationSuperseded);
+                        }
                         return;
                     }
                     continue;
@@ -1979,6 +1988,19 @@ impl RangeLocator {
 
     fn project(&self, field_text: &str) -> Option<String> {
         let normalized = self.wrap.map(|sep| Self::unwrap_rows(field_text, sep));
+        if let (Some(sep), Some(view)) = (self.wrap, normalized.as_deref()) {
+            if !view.contains(&self.original_text) {
+                let alternate =
+                    Self::unwrap_rows(field_text, if sep.is_empty() { " " } else { "" });
+                if alternate.matches(&self.original_text).count() == 1 {
+                    let mut plain = self.clone();
+                    plain.wrap = None;
+                    if plain.project(&alternate).as_deref() == Some(self.original_text.as_str()) {
+                        return Some(self.original_text.clone());
+                    }
+                }
+            }
+        }
         let field_text = normalized.as_deref().unwrap_or(field_text);
         if self.left_context.is_empty() && self.right_context.is_empty() {
             // The insertion occupied the whole field. An empty value is the
@@ -3556,6 +3578,14 @@ mod tests {
 
     #[test]
     fn long_pane_text_survives_reflow_without_guessing_or_changing_editor_semantics() {
+        let text = "open the green folder before lunch";
+        let locator = RangeLocator::for_surface(text, text, None, 64, true).unwrap();
+        assert_eq!(
+            locator
+                .project("open the green\nfolder before lunch")
+                .as_deref(),
+            Some(text)
+        );
         let original = format!(
             "{}星合{}",
             "请核对这部分文字".repeat(10),

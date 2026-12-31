@@ -371,6 +371,7 @@ impl DesktopEditLearning {
 fn observation_failure_reason(error: &EngineError) -> &'static str {
     match error {
         EngineError::Snapshot(_) => "post_insert_snapshot_failed",
+        EngineError::ObservationSuperseded => "post_insert_observation_superseded",
         EngineError::InsertedTextNotFound => "post_insert_anchor_not_found",
         EngineError::Prepare(_) => "reserved_target_changed",
         EngineError::SurfaceTransitionTimeout => "surface_transition_timeout",

@@ -72,6 +72,7 @@ pub fn save_learning_config(
         .config
         .lock()
         .map_err(|_| "config lock poisoned".to_owned())?;
+    let previous = config.learning.clone();
     if let Some(value) = input.auto_promote {
         config.learning.auto_promote = value;
     }
@@ -85,14 +86,11 @@ pub fn save_learning_config(
         config.learning.post_paste_seconds = value.clamp(5, 120);
     }
     let persistence_change = input.persist_edit_evidence_text;
-    let previous_persistence = config.learning.persist_edit_evidence_text;
     if let Some(value) = persistence_change {
         config.learning.persist_edit_evidence_text = value;
     }
     if let Err(error) = config.save() {
-        // Roll the privacy-relevant field back so the live config cannot
-        // report retention as disabled while the engine still persists it.
-        config.learning.persist_edit_evidence_text = previous_persistence;
+        config.learning = previous;
         return Err(error);
     }
     state.edit_learning.configure_promotion(&config.learning);

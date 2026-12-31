@@ -517,16 +517,16 @@ async fn revise(
         IntentSpec::Default,
         context.as_ref().map(|(_, json)| json.as_str()),
         Some(DictationTurn { previous }),
+        || {
+            for index in recorded
+                .into_iter()
+                .chain(context.as_ref().map(|(i, _)| *i))
+            {
+                log.sent(index);
+            }
+        },
     )
     .await;
-    if !matches!(
-        answer.result.fallback_reason,
-        Some(CorrectorFallbackReason::BuildFailed)
-    ) {
-        for index in recorded.into_iter().chain(context.map(|(i, _)| i)) {
-            log.sent(index);
-        }
-    }
     if answer.result.model_applied {
         let revised = answer.result.text.trim();
         let echo = previous

@@ -910,9 +910,11 @@ impl Store {
                 entry.source = DictEntrySource::Learned;
                 entry.hit_count = votes;
                 upsert_dictionary_entry_on(&transaction, &entry)?;
-                transaction.execute("UPDATE learning_proposals SET status=CASE WHEN id=?1 THEN 'confirmed' ELSE 'superseded' END, decided_at=?2
-                    WHERE status='proposed' AND kind='replacement' AND json_extract(payload_json,'$.fromText')=?3 AND json_extract(payload_json,'$.toText')=?4",
-                    params![row.id.to_string(),Utc::now().to_rfc3339(),from,to])?;
+                transaction.execute(
+                    "UPDATE learning_proposals SET status='confirmed', decided_at=?2 WHERE id=?1 AND status='proposed'",
+                    params![row.id.to_string(), Utc::now().to_rfc3339()],
+                )?;
+                retire_matching_proposals(&transaction, row.id)?;
                 promoted += 1;
             } else {
                 continue;
@@ -1065,7 +1067,8 @@ impl Store {
         if decision != "rejected" {
             anyhow::bail!("unsupported edit-learning proposal decision");
         }
-        let changed = self.conn.execute(
+        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
             r#"
             UPDATE learning_proposals
             SET status='rejected', decided_at=?2
@@ -1073,6 +1076,10 @@ impl Store {
             "#,
             params![proposal_id.to_string(), Utc::now().to_rfc3339()],
         )?;
+        if changed == 1 {
+            retire_matching_proposals(&transaction, proposal_id)?;
+        }
+        transaction.commit()?;
         Ok(changed == 1)
     }
 
@@ -1165,6 +1172,7 @@ impl Store {
         if !matching_dictionary_entry_exists {
             upsert_dictionary_entry_on(&transaction, entry)?;
         }
+        retire_matching_proposals(&transaction, proposal_id)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -2160,6 +2168,31 @@ fn supersede_other_revision_proposals_on(
         )?;
     }
     Ok(proposal_ids)
+}
+
+fn retire_matching_proposals(connection: &Connection, id: Uuid) -> Result<()> {
+    connection.execute(
+        r#"UPDATE learning_proposals AS pending SET status='superseded', decided_at=?2
+           WHERE pending.status='proposed' AND EXISTS (
+             SELECT 1 FROM learning_proposals AS decided
+             WHERE decided.id=?1 AND decided.kind=pending.kind
+               AND json_extract(pending.payload_json,'$.term') IS json_extract(decided.payload_json,'$.term')
+               AND json_extract(pending.payload_json,'$.fromText') IS json_extract(decided.payload_json,'$.fromText')
+               AND json_extract(pending.payload_json,'$.toText') IS json_extract(decided.payload_json,'$.toText')
+           )"#,
+        params![id.to_string(), Utc::now().to_rfc3339()],
+    )?;
+    connection.execute(
+        r#"UPDATE feedback_outbox SET acknowledged_at=?1
+           WHERE acknowledged_at IS NULL AND json_array_length(proposal_ids_json)>0
+             AND NOT EXISTS (
+               SELECT 1 FROM json_each(feedback_outbox.proposal_ids_json) ids
+               LEFT JOIN learning_proposals p ON p.id=ids.value
+               WHERE p.id IS NULL OR p.status='proposed'
+             )"#,
+        [Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
 fn enqueue_edit_learning_feedback_on(
@@ -4311,7 +4344,9 @@ mod tests {
         add("OrchadDB", "OrchidDB", 2);
         assert_eq!(store.edit_learning_inbox().unwrap().pending, 0);
         assert_eq!(store.list_dictionary().unwrap()[0].hit_count, 2);
-        let id = add("ClondHub", "CloudHub", 2);
+        add("ClondHub", "CloudHub", 0);
+        let id = add("ClondHub", "CloudHub", 0);
+        assert_eq!(store.edit_learning_inbox().unwrap().pending, 2);
         assert!(store.decide_edit_learning_proposal(id, "rejected").unwrap());
         add("ClondHub", "CloudHub", 2);
         assert_eq!(store.edit_learning_inbox().unwrap().pending, 0);
