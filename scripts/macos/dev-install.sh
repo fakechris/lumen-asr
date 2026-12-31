@@ -85,6 +85,16 @@ if [[ ! -x "$BIN_SRC" ]]; then
   exit 1
 fi
 
+# Read the binary even for --skip-build. The checkout and a reused bundle
+# skeleton may describe different versions than the executable being installed.
+BUILD_INFO="$("$BIN_SRC" --build-info)"
+VERSION="${BUILD_INFO%% *}"
+if [[ ! "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+  echo "ERROR: invalid desktop version in --build-info" >&2
+  exit 1
+fi
+echo "==> desktop build $BUILD_INFO"
+
 # Prefer an existing Tauri-bundled skeleton; otherwise scaffold a minimal .app.
 if [[ ! -d "$APP_DIR" ]]; then
   echo "==> no .app skeleton; creating minimal bundle at $APP_DIR"
@@ -199,6 +209,11 @@ if [[ ! -f "$PLIST" ]]; then
   echo "ERROR: bundle Info.plist not found: $PLIST" >&2
   exit 1
 fi
+
+for key in CFBundleShortVersionString CFBundleVersion; do
+  /usr/bin/plutil -replace "$key" -string "$VERSION" "$PLIST" 2>/dev/null \
+    || /usr/bin/plutil -insert "$key" -string "$VERSION" "$PLIST"
+done
 
 usage_key_count=0
 while IFS= read -r key; do

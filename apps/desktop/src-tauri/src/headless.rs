@@ -66,12 +66,8 @@ pub fn maybe_run_cli() -> Option<i32> {
 /// Print `<version> <git-sha> <build-time>` — the same identity the GUI shows in
 /// Settings, so a caller can confirm exactly which build is installed.
 fn print_build_info() {
-    println!(
-        "{} {} {}",
-        env!("CARGO_PKG_VERSION"),
-        env!("LUMEN_GIT_SHA"),
-        env!("LUMEN_BUILD_TIME"),
-    );
+    let info = crate::commands::build_info();
+    println!("{} {} {}", info.version, info.git_sha, info.build_time);
 }
 
 fn print_help() {

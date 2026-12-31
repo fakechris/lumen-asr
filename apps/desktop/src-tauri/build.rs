@@ -12,6 +12,13 @@ fn emit_build_info() {
     use std::path::Path;
 
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=LUMEN_OFFICIAL_BUILD");
+    println!("cargo:rerun-if-env-changed=TAURI_CLI_VERBOSITY");
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-changed=src");
+    let version = desktop_version();
+    println!("cargo:rustc-env=LUMEN_DESKTOP_VERSION={version}");
 
     // Re-run whenever the checkout moves (commit, checkout, reset) so the
     // embedded sha never goes stale on incremental dev builds. A commit updates
@@ -19,7 +26,11 @@ fn emit_build_info() {
     // refs may also be packed into `packed-refs`. `git rev-parse --git-path`
     // resolves each against the right location, including linked worktrees
     // (HEAD is per-worktree; branch refs / packed-refs live in the common dir).
-    let mut watch = vec![git_path("HEAD"), git_path("packed-refs")];
+    let mut watch = vec![
+        git_path("HEAD"),
+        git_path("packed-refs"),
+        git_path("refs/tags"),
+    ];
     if let Some(branch_ref) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
         // e.g. refs/heads/feat/build-info — the loose file bumped on commit.
         watch.push(git_path(&branch_ref));
@@ -35,6 +46,60 @@ fn emit_build_info() {
     println!("cargo:rustc-env=LUMEN_GIT_SHA={sha}");
 
     println!("cargo:rustc-env=LUMEN_BUILD_TIME={}", build_timestamp());
+}
+
+// The Tauri CLI sets TAURI_CLI_VERBOSITY even without an explicit --config.
+// In that case the bundle uses tauri.conf.json. Release packaging writes the
+// version there before invoking the CLI. Only plain Cargo builds infer a tag.
+fn desktop_version() -> String {
+    if let Ok(overrides) = std::env::var("TAURI_CONFIG") {
+        let config: serde_json::Value =
+            serde_json::from_str(&overrides).expect("invalid TAURI_CONFIG");
+        if let Some(version) = config["version"].as_str() {
+            return version.to_owned();
+        }
+    } else if std::env::var_os("TAURI_CLI_VERBOSITY").is_none()
+        && std::env::var_os("LUMEN_OFFICIAL_BUILD").is_none()
+    {
+        if let Some(version) = local_version() {
+            return version;
+        }
+    }
+    let config: serde_json::Value = serde_json::from_str(include_str!("tauri.conf.json"))
+        .expect("invalid desktop configuration");
+    config["version"]
+        .as_str()
+        .expect("missing desktop version")
+        .to_owned()
+}
+
+fn local_version() -> Option<String> {
+    // Git globs also match suffixes like "rc1" and extra version components.
+    // Give describe only validated tag names so it can find a stable ancestor.
+    let tags = git_output(&["tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"])?;
+    let mut args = vec!["describe", "--tags", "--abbrev=0"];
+    for tag in tags.lines().filter(|tag| stable_version(tag).is_some()) {
+        args.extend(["--match", tag]);
+    }
+    if args.len() == 3 {
+        return None;
+    }
+    git_output(&args)?.strip_prefix('v').map(str::to_owned)
+}
+
+fn stable_version(tag: &str) -> Option<&str> {
+    let version = tag.strip_prefix('v')?;
+    let mut parts = version.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(version)
 }
 
 /// Resolve `name` (e.g. `HEAD`, `packed-refs`, `refs/heads/x`) to its on-disk
