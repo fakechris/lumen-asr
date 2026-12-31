@@ -7,6 +7,7 @@ license.workspace = true
 description = "Lumen ASR desktop shell (Tauri)"
 
 [build-dependencies]
+serde_json = { workspace = true }
 ico = "0.5"
 tauri-build = { version = "2", features = [] }
 chrono = { workspace = true }

@@ -12,6 +12,11 @@ fn emit_build_info() {
     use std::path::Path;
 
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=LUMEN_OFFICIAL_BUILD");
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-changed=src");
+    let version = desktop_version();
+    println!("cargo:rustc-env=LUMEN_DESKTOP_VERSION={version}");
 
     // Re-run whenever the checkout moves (commit, checkout, reset) so the
     // embedded sha never goes stale on incremental dev builds. A commit updates
@@ -19,7 +24,11 @@ fn emit_build_info() {
     // refs may also be packed into `packed-refs`. `git rev-parse --git-path`
     // resolves each against the right location, including linked worktrees
     // (HEAD is per-worktree; branch refs / packed-refs live in the common dir).
-    let mut watch = vec![git_path("HEAD"), git_path("packed-refs")];
+    let mut watch = vec![
+        git_path("HEAD"),
+        git_path("packed-refs"),
+        git_path("refs/tags"),
+    ];
     if let Some(branch_ref) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
         // e.g. refs/heads/feat/build-info — the loose file bumped on commit.
         watch.push(git_path(&branch_ref));
@@ -35,6 +44,50 @@ fn emit_build_info() {
     println!("cargo:rustc-env=LUMEN_GIT_SHA={sha}");
 
     println!("cargo:rustc-env=LUMEN_BUILD_TIME={}", build_timestamp());
+}
+
+// Release packaging writes the tag into tauri.conf.json before Cargo runs.
+// Plain local builds do not run that step, so use a reachable stable tag.
+// A source archive without Git still has the checked-in desktop version.
+fn desktop_version() -> String {
+    if std::env::var_os("LUMEN_OFFICIAL_BUILD").is_none() {
+        if let Some(tag) = git_output(&[
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--match",
+            "v[0-9]*.[0-9]*.[0-9]*",
+            "--exclude",
+            "*-*",
+            "--exclude",
+            "*+*",
+        ]) {
+            if let Some(version) = stable_version(&tag) {
+                return version.to_owned();
+            }
+        }
+    }
+    let config: serde_json::Value = serde_json::from_str(include_str!("tauri.conf.json"))
+        .expect("invalid desktop configuration");
+    config["version"]
+        .as_str()
+        .expect("missing desktop version")
+        .to_owned()
+}
+
+fn stable_version(tag: &str) -> Option<&str> {
+    let version = tag.strip_prefix('v')?;
+    let mut parts = version.split('.');
+    for _ in 0..3 {
+        let part = parts.next()?;
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(version)
 }
 
 /// Resolve `name` (e.g. `HEAD`, `packed-refs`, `refs/heads/x`) to its on-disk
