@@ -107,7 +107,7 @@ pub fn notify_minutes_ready(app: &AppHandle, stats: &MeetingDoneStats) {
 
 /// `RunEvent::Reopen` (macOS): the user clicked the dock icon (or a
 /// notification banner). Surface the window — this time taking focus, it is
-/// an explicit user intent — and tell the front-end which meeting to open.
+/// an explicit user intent — and offer the latest meeting once without changing tabs.
 pub fn handle_reopen(app: &AppHandle) {
     let Some(win) = app.get_webview_window(MAIN_WINDOW) else {
         return;
@@ -115,10 +115,9 @@ pub fn handle_reopen(app: &AppHandle) {
     let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();
-    let meeting_id = app.try_state::<crate::AppState>().and_then(|state| {
-        let slot = state.last_finished_meeting.lock().ok()?;
-        slot.clone()
-    });
+    let meeting_id = app
+        .try_state::<crate::AppState>()
+        .and_then(|state| state.last_finished_meeting.lock().ok()?.take());
     let _ = app.emit("app-reopened", AppReopenedEvent { meeting_id });
 }
 
