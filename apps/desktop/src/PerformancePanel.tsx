@@ -178,7 +178,7 @@ function Recent({ rows }: { rows: Sample[] }) {
     <section className="perf-box">
       <header>
         <strong>逐次记录</strong>
-        <small>点击展开 · 单位 ms</small>
+        <small>点击展开 · 耗时单位 ms</small>
       </header>
       <div className="perf-table">
         <div className="perf-line">
@@ -212,7 +212,11 @@ function Recent({ rows }: { rows: Sample[] }) {
                 <div>
                   {[...stages, ...elapsed, ...delivery, ...stream, ...ai.slice(0, -1), ...tokens].map((m) => (
                     <span key={m.label}>
-                      {m.label} <b>{number(m.read(r))}</b>
+                      {m.label}{" "}
+                      <b>
+                        {number(m.read(r))}
+                        {tokens.includes(m) ? " tokens" : ""}
+                      </b>
                     </span>
                   ))}
                 </div>

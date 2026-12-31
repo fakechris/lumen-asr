@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buckets, summarize, stages, tokens, stream, type Sample } from "../src/performance.ts";
+import { engineLabel, buckets, summarize, stages, tokens, stream, type Sample } from "../src/performance.ts";
 
 test("nearest-rank percentiles exclude missing and invalid samples, retain zero", () => {
   const values = [...Array.from({ length: 20 }, (_, i) => i), null, undefined, NaN, -1];
@@ -25,4 +25,9 @@ test("bypassed correction and old stream metrics do not create artificial zeros"
   const old = { corrector_ms: 0, timing: null, insert_ms: 0, outcome: "not_requested" } as Sample;
   for (const m of [...tokens, ...stream, stages[3], stages[4]])
     assert.equal(summarize([m.read(old)], "平均"), null);
+});
+
+test("a batch fallback retains diagnostics without claiming streaming success", () => {
+  const row = { engine: "batch", timing: { stream: { batch_fallback: true, two_pass: true } } } as Sample;
+  assert.equal(engineLabel(row), "batch · 回退批量识别");
 });

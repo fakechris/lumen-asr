@@ -990,6 +990,9 @@ pub fn start_recording_inner(state: &AppState, app: Option<&AppHandle>) -> Resul
         state.context.clear_active();
         error.to_string()
     })?;
+    if let Some(handle) = state.realtime.lock().as_ref() {
+        handle.clock.capture_started();
+    }
     *ducking = guard;
     let reserve = state.config.lock().is_ok_and(|cfg| {
         cfg.output.selection_rewrite
@@ -2590,6 +2593,7 @@ async fn finish_realtime(
     let elapsed = elapsed_ms(started);
     let mut stream = clock.snapshot();
     stream.finish_ms = Some(elapsed);
+    stream.batch_fallback = !matches!(&outcome, Ok(out) if !out.text.trim().is_empty());
     attempt
         .pipeline_metrics
         .timing

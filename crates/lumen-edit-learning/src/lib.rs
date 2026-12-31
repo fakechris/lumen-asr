@@ -459,6 +459,9 @@ impl EditLearningEngine {
     ) -> Result<(), EngineError> {
         let mut pending = self.transition.lock().await;
         let key = surface.descriptor().surface_key.clone();
+        // Reject a moved target before disturbing the previous observation.
+        // Recheck immediately before delivery after any transition wait.
+        self.prepare_surface(&surface).await?;
         pending.remove(&key);
         if !self
             .stop_sessions_for_surface(surface.descriptor(), STOP_ALREADY_INSERTED_SAME_SURFACE)

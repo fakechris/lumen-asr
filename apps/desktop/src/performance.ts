@@ -21,6 +21,7 @@ export type Sample = {
     after_inject_ms: Reading;
     text_ready_ms: Reading;
     stream: null | {
+      batch_fallback?: boolean;
       two_pass: boolean;
       incremental: boolean;
       pause_preview: boolean;
@@ -60,6 +61,7 @@ const blue = "#4583ce",
 export function engineLabel(r: Sample) {
   const s = r.timing?.stream;
   if (!s) return r.engine || "未知引擎";
+  if (s.batch_fallback) return (r.engine || "未知引擎") + " · 回退批量识别";
   const mode = s.pause_preview ? "停顿预修正" : s.incremental ? "增量修正" : s.two_pass ? "二遍识别" : "实时";
   return r.engine + " · " + mode;
 }

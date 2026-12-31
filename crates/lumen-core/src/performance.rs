@@ -17,6 +17,7 @@ pub struct DictationTiming {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamTiming {
+    pub batch_fallback: bool,
     pub two_pass: bool,
     pub pause_preview: bool,
     pub incremental: bool,

@@ -1331,6 +1331,7 @@ pub(crate) struct StreamClock {
 
 #[derive(Debug, Default)]
 struct StreamSamples {
+    capture_start: Option<std::time::Instant>,
     last_update: Option<u64>,
     last_end: u64,
     data: lumen_core::performance::StreamTiming,
@@ -1342,6 +1343,9 @@ impl StreamClock {
             start: std::time::Instant::now(),
             samples: Default::default(),
         }
+    }
+    pub(crate) fn capture_started(&self) {
+        self.samples.lock().capture_start = Some(std::time::Instant::now());
     }
     fn update(&self) {
         let ms = self.start.elapsed().as_millis() as u64;
@@ -1362,8 +1366,11 @@ impl StreamClock {
     // Only count advancing provider timestamps. Old utterances may be
     // repeated in every cumulative preview, including during silence.
     fn lag(&self, end: u64) {
-        let now = self.start.elapsed().as_millis() as u64;
         let mut s = self.samples.lock();
+        let Some(origin) = s.capture_start else {
+            return;
+        };
+        let now = origin.elapsed().as_millis() as u64;
         if end <= s.last_end || end > now {
             return;
         }
@@ -1383,6 +1390,12 @@ fn stream_clock_ignores_duplicate_and_invalid_audio_cursors() {
     let mut clock = StreamClock::new();
     clock.start -= Duration::from_secs(2);
     clock.update();
+    clock.lag(1);
+    assert_eq!(clock.snapshot().lag_samples, 0);
+    clock.capture_started();
+    clock.lag(1500);
+    assert_eq!(clock.snapshot().lag_samples, 0);
+    clock.samples.lock().capture_start = Some(clock.start);
     clock.lag(1500);
     clock.lag(1500);
     clock.lag(1200);
@@ -1740,7 +1753,12 @@ async fn run_pump_inner(
             if let Some(sender) = preview {
                 offer_preview(text, sender, true);
             }
-            *partial.lock() = text.clone();
+            let mut previous = partial.lock();
+            if *previous == *text {
+                return;
+            }
+            previous.clone_from(text);
+            drop(previous);
             if let Some(sink) = on_partial.as_ref() {
                 sink(text);
             }
